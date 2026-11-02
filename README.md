@@ -1,5 +1,7 @@
 # Figma / App 视觉验收
 
+仓库默认分支 `main` 是完整版本的统一维护入口，后续规则与工具在此持续迭代。仓库只保存可复用规则、代码和测试；设计稿、设备截图、对比证据、验收报告及 `work/` 临时文件仅保存在本机，不提交到 Git。
+
 本项目用 Figma 设计稿和设备截图做静态 UI 验收。完整流程与判定规则见 [`ui-design-review` Skill](.agents/skills/ui-design-review/SKILL.md)，文案分类见 [`COPY-CLASSIFICATION.md`](.agents/skills/ui-design-review/COPY-CLASSIFICATION.md)。创建新文件或验收目录前，先读 workspace 根目录的《问题与报错日志.md》。
 
 ## 输入与输出
