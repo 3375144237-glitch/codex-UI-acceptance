@@ -3,6 +3,7 @@ node_modules
 __pycache__/
 *.pyc
 .DS_Store
+work/
 outputs/*
 !outputs/.gitkeep
 screenshots/device/*
