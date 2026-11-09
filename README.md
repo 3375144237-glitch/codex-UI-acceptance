@@ -26,11 +26,11 @@ PX 截图不是设备自身 @2x 时，以用户确认的倍率替换 `--already-
 
 ## 可选辅助脚本
 
-`label_evidence_header.py` 给证据图添加上方标题条；`add_review_note.py` 在现有工作簿副本中添加备注或设计依据截图。两者都需显式输出新文件，不覆盖来源。
+`label_evidence_header.py` 给证据图添加上方标题条；`add_review_note.py` 是工作簿副本的通用补图工具。正式验收表的备注仅嵌入间距问题对应的 Figma 研发模式真实截图，其他问题备注留空；文字、URL、节点 ID 和普通设计导出图不能替代。两脚本都需显式输出新文件，不覆盖来源；正式表格的创建与编辑仍使用当前电子表格 Skill。
 
 ```bash
 .venv/bin/python scripts/label_evidence_header.py --input evidence/problem.png --output evidence/problem-labeled.png --label "问题说明"
-.venv/bin/python scripts/add_review_note.py --workbook report.xlsx --sheet 验收记录 --cell F6 --note "设计依据见附图" --image evidence/design-spacing.png --image-cell F7 --output report-with-note.xlsx
+.venv/bin/python scripts/add_review_note.py --workbook report.xlsx --sheet 验收记录 --image evidence/figma-dev-spacing.png --image-cell F6 --output report-with-note.xlsx
 ```
 
 运行测试：`.venv/bin/python -m unittest discover -s tests -v`。

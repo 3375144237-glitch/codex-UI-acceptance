@@ -18,7 +18,7 @@
 高优先级来源覆盖低优先级来源：
 
 1. 用户已确认的项目文案登记表。
-2. Figma 评论 `COPY=FIXED / DYNAMIC / TEMPLATE`。验收前用 `~/.codex/bin/figma-comments "<Figma链接>" --json` 读取评论正文、回复和锚点；容器评论对整个子树生效。
+2. Figma 评论 `COPY=FIXED / DYNAMIC / TEMPLATE`。Comment、Annotation、Measurement 均按主 Skill 的“评论”规则读取并保留来源；正文、回复、注释或测量标注中的文案性质说明同等生效。容器上的说明对整个子树生效；冲突无法消解时归 U。
 3. 图层名开头的 `【固定】` 或 `【动态】` 标记；容器标记对整个子树生效。此标记可选，不要求设计师必须添加。
 4. 组件实例文字被覆盖，且主组件将其定义为可替换的 `TEXT` 属性：判 D，把握度中。
 5. 结构规则。
