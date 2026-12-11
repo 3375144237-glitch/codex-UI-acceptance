@@ -2,13 +2,14 @@
 
 统一入口为 [codex-UI-acceptance](https://github.com/3375144237-glitch/codex-UI-acceptance)，默认分支 `main` 是完整版本，后续规则与工具在此持续迭代。仓库只保存可复用规则、代码和测试；设计稿、设备截图、对比证据、验收报告及 `work/` 临时文件仅保存在本机，不提交到 Git。
 
-本项目用 Figma 设计稿和设备截图做静态 UI 验收。完整流程与判定规则见 [`ui-design-review` Skill](.agents/skills/ui-design-review/SKILL.md)，文案分类见 [`COPY-CLASSIFICATION.md`](.agents/skills/ui-design-review/COPY-CLASSIFICATION.md)。创建新文件或验收目录前，先读 workspace 根目录的《问题与报错日志.md》。
+本项目用 Figma 设计稿与可访问的研发页面或设备截图做 UI 验收。完整流程与判定规则见 [`ui-design-review` Skill](.agents/skills/ui-design-review/SKILL.md)，文案分类见 [`COPY-CLASSIFICATION.md`](.agents/skills/ui-design-review/COPY-CLASSIFICATION.md)。创建新文件或验收目录前，先读 workspace 根目录的《问题与报错日志.md》。
 
 ## 输入与输出
 
+- 能直接访问研发页面时，由 Codex 自行采集实际渲染截图并验收，无需用户另传设备截图，也不在 Figma 新建或写入对比页；直接输出含问题证据的验收文档。没有指定在线表格时默认交付本地可编辑 `.xlsx` 和覆盖进度。页面访问或目标状态受阻时仅补齐受影响范围的必要输入，详细规则见 Skill 的“研发页面直验”。
 - 设计图可放 `screenshots/design/`，设备图可放 `screenshots/device/`，也可向命令传入其他本机路径；原图保持不变。
 - 每轮输出放 `outputs/design-review/<日期>/<页面-设备>/`，包含输入副本、归一图、叠图、`review.json` 和报告。`work/` 存临时分析与草稿。
-- 本项目设计稿以 720px 宽为 @2x 基准。REM 等比缩放设备图到 720px；PX 使用用户确认的设备 @2x 目标宽度和截图倍率。缺少这些信息时按 Skill 记录未验收范围。
+- 本项目设计稿以 720px 宽为 @2x 基准。REM 等比缩放设备图到 720px；PX 使用用户确认或直验采集时已核实的 @2x 目标宽度和截图倍率。缺少这些信息时按 Skill 记录未验收范围。
 
 ## 使用命令
 
@@ -22,7 +23,7 @@
 .venv/bin/python scripts/ui_review.py batch-report --root outputs/design-review/YYYY-MM-DD/批次名称
 ```
 
-PX 截图不是设备自身 @2x 时，以用户确认的倍率替换 `--already-2x` 为 `--screenshot-scale <倍率>`。长设计稿可给 `compare` 增加 `--design-y <设计稿@2x纵坐标>`。`compare` 每次只处理一组已配对图片；像素差异和整屏叠图仅作定位线索，结论须按 Skill 逐元素复核。
+PX 截图不是设备自身 @2x 时，以用户确认或直验采集时已核实的倍率替换 `--already-2x` 为 `--screenshot-scale <倍率>`。直验页面先自行采集并保存截图，再传给 `compare`；此命令自身不访问 URL。长设计稿可给 `compare` 增加 `--design-y <设计稿@2x纵坐标>`。`compare` 每次只处理一组已配对图片；像素差异和整屏叠图仅作定位线索，结论须按 Skill 逐元素复核。
 
 ## 可选辅助脚本
 
