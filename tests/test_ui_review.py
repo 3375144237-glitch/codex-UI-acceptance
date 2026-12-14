@@ -5,7 +5,7 @@ import argparse
 import unittest
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageCms, ImageDraw
 from openpyxl import load_workbook
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -47,6 +47,17 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(heat.size, design.size)
         self.assertEqual(len(candidates), 1)
         self.assertGreaterEqual(candidates[0]["bbox"]["width"], 20)
+
+    def test_open_rgb_applies_embedded_color_profile(self):
+        with tempfile.TemporaryDirectory() as temp:
+            # A tagged LAB image makes raw conversion and ICC conversion visibly different.
+            path = Path(temp) / "color.tif"
+            profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("LAB"))
+            tagged = Image.new("LAB", (1, 1), (172, 36, 17))
+            tagged.save(path, icc_profile=profile.tobytes())
+            srgb = ImageCms.createProfile("sRGB")
+            expected = ImageCms.profileToProfile(tagged, profile, srgb, outputMode="RGB")
+            self.assertEqual(ui_review.open_rgb(path).getpixel((0, 0)), expected.getpixel((0, 0)))
 
     def test_different_dimensions_do_not_create_pixel_candidates(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -137,17 +148,11 @@ class WorkbookTests(unittest.TestCase):
             (session / "review.json").write_text(json.dumps(review, ensure_ascii=False), encoding="utf-8")
             report = ui_review.generate_report(session, review)
             workbook = load_workbook(report)
-            sheet = workbook["验收记录"]
+            sheet = workbook[ui_review.REPORT_SHEET]
             self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)], ui_review.VISIBLE_HEADERS)
             self.assertEqual(len(sheet._images), 1)
             self.assertTrue(sheet.column_dimensions["G"].hidden)
-            info_sheet = workbook["验收信息"]
-            self.assertEqual(info_sheet.cell(5, 2).value, "处理后设备截图 @2x 像素坐标")
-            detail_sheet = workbook["问题详情"]
-            self.assertEqual(detail_sheet.cell(1, 2).value, "问题类别")
-            self.assertEqual(detail_sheet.cell(2, 2).value, "布局与对齐")
-            self.assertEqual(detail_sheet.cell(2, 3).value, "首页/默认态、首页/长文案")
-            self.assertEqual(detail_sheet.cell(1, 10).value, "证据图")
+            self.assertEqual(workbook.sheetnames, ["验收问题"])
             sheet.cell(2, 3, "手动修订后的描述")
             sheet.cell(2, 4, "P2")
             sheet.cell(2, 5, "修复中")
@@ -155,7 +160,7 @@ class WorkbookTests(unittest.TestCase):
             workbook.save(report)
 
             ui_review.generate_report(session, review)
-            updated = load_workbook(report)["验收记录"]
+            updated = load_workbook(report)[ui_review.REPORT_SHEET]
             self.assertEqual(updated.cell(2, 3).value, "手动修订后的描述")
             self.assertEqual(updated.cell(2, 4).value, "P2")
             self.assertEqual(updated.cell(2, 5).value, "修复中")
@@ -188,13 +193,14 @@ class WorkbookTests(unittest.TestCase):
             }
             old_report = ui_review.generate_report(previous, review)
             old_book = load_workbook(old_report)
-            old_sheet = old_book["验收记录"]
+            old_sheet = old_book[ui_review.REPORT_SHEET]
+            old_sheet.title = "验收记录"
             old_sheet.cell(2, 5, "修复中")
             old_sheet.cell(2, 6, "下轮继续跟进")
             old_book.save(old_report)
 
             new_report = ui_review.generate_report(current, review, str(old_report))
-            new_sheet = load_workbook(new_report)["验收记录"]
+            new_sheet = load_workbook(new_report)[ui_review.REPORT_SHEET]
             self.assertEqual(new_sheet.cell(2, 5).value, "修复中")
             self.assertEqual(new_sheet.cell(2, 6).value, "下轮继续跟进")
 
@@ -240,42 +246,28 @@ class WorkbookTests(unittest.TestCase):
 
             report = ui_review.generate_batch_report(root)
             workbook = load_workbook(report)
-            sheet = workbook["验收记录"]
+            sheet = workbook[ui_review.REPORT_SHEET]
             self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)], ui_review.VISIBLE_HEADERS)
             self.assertEqual(sheet.max_row, 3)
             self.assertEqual(len(sheet._images), 2)
             self.assertEqual(sheet.cell(2, 3).value, "[NAV-01] 底部导航间距不一致 · 来源截图：01-page-a/IMG_1.png")
             self.assertEqual(sheet.cell(3, 3).value, "[NAV-01] 底部导航间距不一致 · 来源截图：02-page-b/IMG_2.png")
             self.assertNotEqual(sheet.cell(2, 7).value, sheet.cell(3, 7).value)
-            details = workbook["问题详情"]
-            self.assertEqual(details.max_row, 3)
-            self.assertEqual(details.cell(2, 5).value, "01-page-a/IMG_1.png")
-            self.assertEqual(details.cell(3, 5).value, "02-page-b/IMG_2.png")
-            coverage = workbook["截图清单"]
-            self.assertEqual(coverage.max_row, 5)
-            self.assertEqual(coverage.cell(2, 3).value, "01-page-a/IMG_1.png")
-            self.assertEqual(coverage.cell(4, 7).value, "已验收，未发现明确差异")
-            self.assertTrue(coverage.cell(4, 8).hyperlink)
-            self.assertTrue(coverage.cell(4, 9).hyperlink)
-            self.assertEqual(coverage.cell(4, 9).value, "03-clean/overlay.png")
-            self.assertEqual(coverage.cell(5, 3).value, "IMG_4.png")
-            self.assertEqual(coverage.cell(5, 6).value, 1)
-            self.assertIn("P14-01", coverage.cell(5, 7).value)
-            self.assertIn("没有原始设备图", coverage.cell(5, 11).value)
+            self.assertEqual(workbook.sheetnames, ["验收问题"])
 
             sheet.cell(2, 5, "修复中")
             sheet.cell(2, 6, "保留备注")
             workbook.save(report)
             ui_review.generate_batch_report(root)
-            updated = load_workbook(report)["验收记录"]
+            updated = load_workbook(report)[ui_review.REPORT_SHEET]
             self.assertEqual(updated.cell(2, 5).value, "修复中")
             self.assertEqual(updated.cell(2, 6).value, "保留备注")
 
-    def test_batch_report_groups_confirmed_issue_across_devices(self):
+    def test_batch_report_groups_confirmed_issue_across_screenshots(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "batch"
-            sessions = [root / "01-ios", root / "02-android"]
-            for index, (session, device) in enumerate(zip(sessions, ("IOS", "安卓")), 1):
+            sessions = [root / "01-ios", root / "02-android", root / "03-android"]
+            for index, (session, device) in enumerate(zip(sessions, ("IOS", "安卓", "安卓")), 1):
                 session.mkdir(parents=True)
                 Image.new("RGB", (720, 240), "white").save(session / "device-prepared.png")
                 review = {
@@ -300,24 +292,20 @@ class WorkbookTests(unittest.TestCase):
 
             report = ui_review.generate_batch_report(root)
             workbook = load_workbook(report)
-            sheet = workbook["验收记录"]
+            sheet = workbook[ui_review.REPORT_SHEET]
             self.assertEqual(sheet.max_row, 2)
             self.assertEqual(sheet.cell(2, 1).value, "IOS、安卓")
             self.assertEqual(sheet.cell(2, 3).value,
-                             "[P01-01] 按钮间距不一致 · 来源截图：01-ios/device-1.png、02-android/device-2.png")
+                             "[P01-01] 按钮间距不一致 · 来源截图：01-ios/device-1.png、02-android/device-2.png、03-android/device-3.png")
             self.assertEqual(sheet.cell(2, 7).value, "shared::P01-01")
             self.assertEqual(len(sheet._images), 1)
-            details = workbook["问题详情"]
-            self.assertEqual(details.max_row, 3)
-            self.assertEqual([details.cell(row, 2).value for row in (2, 3)], ["P01-01", "P01-01"])
-            self.assertEqual([details.cell(row, 3).value for row in (2, 3)], ["IOS", "安卓"])
-            self.assertEqual([details.cell(row, 13).value for row in (2, 3)], ["20, 30, 40, 20"] * 2)
-            self.assertTrue(all((root / details.cell(row, 14).value).is_file() for row in (2, 3)))
-            self.assertEqual(workbook["截图清单"].max_row, 3)
+            self.assertEqual(workbook.sheetnames, ["验收问题"])
+            for session in sessions:
+                self.assertEqual(len(list((session / "evidence" / "crops").glob("*.jpg"))), 1)
 
             sheet.cell(2, 6, "保留人工备注")
             workbook.save(report)
-            regenerated = load_workbook(ui_review.generate_batch_report(root))["验收记录"]
+            regenerated = load_workbook(ui_review.generate_batch_report(root))[ui_review.REPORT_SHEET]
             self.assertEqual(regenerated.cell(2, 6).value, "保留人工备注")
 
             second_review_path = sessions[1] / "review.json"
@@ -326,7 +314,7 @@ class WorkbookTests(unittest.TestCase):
             second_review_path.write_text(json.dumps(second_review, ensure_ascii=False), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "共享问题 P01-01"):
                 ui_review.generate_batch_report(root)
-            self.assertEqual(load_workbook(report)["验收记录"].cell(2, 6).value, "保留人工备注")
+            self.assertEqual(load_workbook(report)[ui_review.REPORT_SHEET].cell(2, 6).value, "保留人工备注")
 
 
 class WorkflowTests(unittest.TestCase):
@@ -375,9 +363,11 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(updated["overlay"]["alignment"], "right")
             self.assertEqual(updated["overlay"]["offset_y"], 18)
             self.assertEqual(updated["findings"], review["findings"])
-            info = load_workbook(session / "report.xlsx")["验收信息"]
-            self.assertEqual(info.cell(9, 2).value, "right")
-            self.assertEqual(info.cell(10, 2).value, 18)
+            with (session / "report.xlsx").open("rb") as source:
+                workbook = load_workbook(source, read_only=True)
+                self.assertEqual(workbook.sheetnames, ["验收问题"])
+                self.assertEqual(workbook[ui_review.REPORT_SHEET].max_row, 1)
+                workbook.close()
 
     def test_long_design_is_cropped_at_matched_y_to_device_viewport_height(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -413,10 +403,6 @@ class WorkflowTests(unittest.TestCase):
             with Image.open(session / "design-prepared.png") as prepared_design:
                 self.assertEqual(prepared_design.size, (720, 300))
             self.assertEqual(len(review["findings"]), 0)
-            info = load_workbook(session / "report.xlsx")["验收信息"]
-            self.assertEqual(info.cell(6, 1).value, "设计稿参考区段（@2x坐标）")
-            self.assertIn("'y': 250", info.cell(6, 2).value)
-
     def test_long_design_crop_out_of_bounds_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)

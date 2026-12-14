@@ -11,10 +11,12 @@ import re
 import shutil
 import sys
 import tempfile
+import warnings
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageCms, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from openpyxl import Workbook, load_workbook
 from openpyxl.drawing.image import Image as SheetImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -22,6 +24,8 @@ from openpyxl.worksheet.datavalidation import DataValidation
 
 
 VISIBLE_HEADERS = ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"]
+REPORT_SHEET = "验收问题"
+PIXEL_CANDIDATE = "像素差异候选"
 PRIORITIES = ["待评估", "P0", "P1", "P2", "P3"]
 STATUSES = ["待确认", "待修复", "修复中", "已修复", "不修复"]
 OVERLAY_ALIGNMENTS = ("left", "right", "center")
@@ -41,7 +45,20 @@ ANNOTATION_FONTS = [
 
 def open_rgb(path: Path) -> Image.Image:
     with Image.open(path) as source:
-        return ImageOps.exif_transpose(source).convert("RGB")
+        image = ImageOps.exif_transpose(source)
+        profile = image.info.get("icc_profile")
+        if profile is not None:
+            try:
+                input_profile = ImageCms.getOpenProfile(BytesIO(profile))
+                srgb = ImageCms.createProfile("sRGB")
+                if image.mode not in ("RGB", "CMYK", "L", "LAB"):
+                    image = image.convert("RGB")
+                return ImageCms.profileToProfile(image, input_profile, srgb, outputMode="RGB")
+            except (ImageCms.PyCMSError, OSError):
+                warnings.warn(f"{path.name} 的 ICC 色彩配置无法转换，颜色差异须另行核实。", stacklevel=2)
+        rgb = image.convert("RGB")
+        rgb.info.pop("icc_profile", None)
+        return rgb
 
 
 def annotation_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -143,7 +160,7 @@ def difference_candidates(
                 "measurement": "",
                 "recommendation": "",
                 "design_basis": "",
-                "kind": "像素差异候选",
+                "kind": PIXEL_CANDIDATE,
             }
         )
     return Image.merge("RGB", raw_diff.split()), Image.merge("RGB", heat.split()), candidates
@@ -447,21 +464,27 @@ def crop_annotated(image: Image.Image, bbox: dict[str, Any] | None, issue_id: st
 def _previous_fields(path: Path | None) -> dict[str, dict[str, Any]]:
     if path is None or not path.exists():
         return {}
-    workbook = load_workbook(path, data_only=True)
-    if "验收记录" not in workbook.sheetnames:
+    workbook = load_workbook(path, data_only=True, read_only=True)
+    try:
+        for name in (REPORT_SHEET, "验收记录"):
+            if name in workbook.sheetnames:
+                sheet = workbook[name]
+                return {
+                    str(issue_id): {
+                        "description": description, "priority": priority, "status": status, "remarks": remarks,
+                    }
+                    for description, priority, status, remarks, issue_id in sheet.iter_rows(
+                        min_row=2, min_col=3, max_col=7, values_only=True
+                    )
+                    if issue_id
+                }
         return {}
-    sheet = workbook["验收记录"]
-    saved: dict[str, dict[str, Any]] = {}
-    for row in range(2, sheet.max_row + 1):
-        issue_id = sheet.cell(row, 7).value
-        if issue_id:
-            saved[str(issue_id)] = {
-                "description": sheet.cell(row, 3).value,
-                "priority": sheet.cell(row, 4).value,
-                "status": sheet.cell(row, 5).value,
-                "remarks": sheet.cell(row, 6).value,
-            }
-    return saved
+    finally:
+        workbook.close()
+
+
+def confirmed_findings(review: dict[str, Any]) -> list[dict[str, Any]]:
+    return [finding for finding in review.get("findings", []) if finding.get("kind") != PIXEL_CANDIDATE]
 
 
 def generate_report(session: Path, review: dict[str, Any], previous_report: str | None = None) -> Path:
@@ -470,38 +493,44 @@ def generate_report(session: Path, review: dict[str, Any], previous_report: str 
     existing = session / "report.xlsx"
     state_source = Path(previous_report) if previous_report else (existing if existing.exists() else None)
     saved = _previous_fields(state_source)
-    findings = review.get("findings", [])
+    findings = confirmed_findings(review)
     crops_dir = session / "evidence" / "crops"
 
     workbook = Workbook()
     sheet = workbook.active
-    sheet.title = "验收记录"
+    sheet.title = REPORT_SHEET
     sheet.append(VISIBLE_HEADERS + ["问题ID"])
+    displayed: set[str] = set()
+    row = 2
     for index, finding in enumerate(findings, 1):
         issue_id = str(finding.get("id") or f"M-{index:03d}")
+        display_id = str(finding.get("shared_issue_id") or "").strip() or issue_id
         crop_path = crops_dir / f"{index:03d}-{hashlib.sha1(issue_id.encode('utf-8')).hexdigest()[:8]}.jpg"
         bbox = finding.get("bbox") or finding.get("device_bbox")
-        crop_annotated(device_image, bbox, issue_id, crop_path)
+        crop_annotated(device_image, bbox, display_id, crop_path)
+        if display_id in displayed:
+            continue
         values = {
             "description": finding.get("description") or "待填写问题描述",
             "priority": finding.get("priority") or "待评估",
             "status": finding.get("status") or "待确认",
             "remarks": finding.get("remarks") or "",
         }
-        values.update(saved.get(issue_id, {}))
-        row = index + 1
+        values.update(saved.get(display_id, saved.get(issue_id, {})))
         sheet.cell(row, 1, finding.get("device") or review.get("device") or "待填写")
         sheet.cell(row, 3, values["description"])
         sheet.cell(row, 4, values["priority"])
         sheet.cell(row, 5, values["status"])
         sheet.cell(row, 6, values["remarks"])
-        sheet.cell(row, 7, issue_id)
+        sheet.cell(row, 7, display_id)
         embedded = SheetImage(str(crop_path))
         scale = min(190 / embedded.width, 140 / embedded.height, 1.0)
         embedded.width = max(1, int(embedded.width * scale))
         embedded.height = max(1, int(embedded.height * scale))
         sheet.add_image(embedded, f"B{row}")
         sheet.row_dimensions[row].height = 108
+        displayed.add(display_id)
+        row += 1
 
     header_fill = PatternFill("solid", fgColor="263746")
     header_font = Font(color="FFFFFF", bold=True)
@@ -529,63 +558,6 @@ def generate_report(session: Path, review: dict[str, Any], previous_report: str 
         priority_validation.add(f"D2:D{sheet.max_row}")
         status_validation.add(f"E2:E{sheet.max_row}")
 
-    detail = workbook.create_sheet("问题详情")
-    detail_headers = ["问题ID", "问题类别", "影响页面/状态", "本条证据页面/状态", "设计依据", "预期", "实际", "差异/测量", "修复建议", "证据图"]
-    detail.append(detail_headers)
-    for index, finding in enumerate(findings, 1):
-        issue_id = str(finding.get("id") or f"M-{index:03d}")
-        crop_path = crops_dir / f"{index:03d}-{hashlib.sha1(issue_id.encode('utf-8')).hexdigest()[:8]}.jpg"
-        detail.append([
-            issue_id,
-            finding.get("category") or "",
-            "、".join(finding.get("affected_pages", [])) if isinstance(finding.get("affected_pages"), list) else (finding.get("affected_pages") or ""),
-            finding.get("page_state") or review.get("page") or "",
-            finding.get("design_basis") or "",
-            finding.get("expected") or "",
-            finding.get("actual") or "",
-            finding.get("measurement") or "",
-            finding.get("recommendation") or "",
-            str(crop_path.relative_to(session)),
-        ])
-    for cell in detail[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    for row in detail.iter_rows(min_row=2):
-        for cell in row:
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-    for column, width in {"A": 25, "B": 20, "C": 30, "D": 30, "E": 34, "F": 34, "G": 34, "H": 24, "I": 34, "J": 32}.items():
-        detail.column_dimensions[column].width = width
-    detail.freeze_panes = "A2"
-    detail.auto_filter.ref = f"A1:J{max(detail.max_row, 1)}"
-
-    info = workbook.create_sheet("验收信息")
-    info.append(["项目", "内容"])
-    info_rows = [
-        ("页面", review.get("page", "")),
-        ("设备", review.get("device", "")),
-        ("实现方式", review.get("mode", "")),
-        ("比较坐标单位", review.get("coordinate_unit", "处理后设备截图 @2x 像素坐标")),
-        ("设计稿参考区段（@2x坐标）", str(review.get("design", {}).get("reference_region", ""))),
-        ("归一规则", review.get("normalization", {}).get("rule", "")),
-        ("设备截图原始尺寸", str(review.get("device_image", {}).get("size", ""))),
-        ("叠图对齐方式", review.get("overlay", {}).get("alignment", "left")),
-        ("设备图纵向偏移（@2x像素）", review.get("overlay", {}).get("offset_y", 0)),
-        ("红色图层透明度", f"{round(review.get('overlay', {}).get('opacity', OVERLAY_OPACITY) * 100)}%"),
-        ("各锚点横向偏移（@2x像素）", str(review.get("overlay", {}).get("x_offsets", {}))),
-        ("差异比较", review.get("comparison_note", "")),
-    ]
-    for row in info_rows:
-        info.append(list(row))
-    for cell in info[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-    info.column_dimensions["A"].width = 24
-    info.column_dimensions["B"].width = 88
-    for row in info.iter_rows(min_row=2):
-        for cell in row:
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-
     destination = session / "report.xlsx"
     with tempfile.NamedTemporaryFile(prefix="report-", suffix=".xlsx", dir=session, delete=False) as temp:
         temporary_path = Path(temp.name)
@@ -609,72 +581,35 @@ def generate_batch_report(batch_root: Path, destination: Path | None = None) -> 
     destination.parent.mkdir(parents=True, exist_ok=True)
     previous = _previous_fields(destination)
     progress_path = batch_root / "配对与进度.md"
-    progress_sources: dict[int, tuple[str, str, str, str]] = {}
+    progress_sources: dict[int, str] = {}
     if progress_path.is_file():
         for line in progress_path.read_text(encoding="utf-8").splitlines():
             if not line.startswith("|") or line.lstrip().startswith("|---"):
                 continue
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-            if len(cells) < 5 or not cells[0].isdigit():
+            if len(cells) < 2 or not cells[0].isdigit():
                 continue
             match = re.search(r"`([^`]+\.(?:png|jpe?g|webp))`", cells[1], re.IGNORECASE)
             if match:
-                progress_sources[int(cells[0])] = (match.group(1), cells[2], cells[3], cells[4])
+                progress_sources[int(cells[0])] = match.group(1)
 
     workbook = Workbook()
     sheet = workbook.active
-    sheet.title = "验收记录"
+    sheet.title = REPORT_SHEET
     sheet.append(VISIBLE_HEADERS + ["记录键"])
-    detail = workbook.create_sheet("问题详情")
-    detail.append([
-        "页面组", "问题ID", "设备", "页面/状态", "来源设备截图", "来源设计稿", "问题类别",
-        "设计依据", "预期", "实际", "差异/测量", "修复建议", "设备截图@2x坐标", "局部证据图", "验收目录",
-    ])
-    coverage = workbook.create_sheet("截图清单")
-    coverage.append(["序号", "设备", "来源设备截图", "页面/可见状态", "对应设计稿", "已登记问题数", "验收状态", "并排对照图", "红色叠图", "验收目录", "备注"])
-
     row = 2
     shared_rows: dict[str, dict[str, Any]] = {}
-    represented_sources: set[int] = set()
     for review_path in review_paths:
         session = review_path.parent.resolve()
         review = load_review(session)
-        findings = review.get("findings", [])
+        findings = confirmed_findings(review)
         session_key = session.relative_to(batch_root).as_posix()
         session_prefix = session.name.split("-", 1)[0]
-        progress_entry = progress_sources.get(int(session_prefix)) if session_prefix.isdigit() else None
-        if session_prefix.isdigit() and progress_entry:
-            represented_sources.add(int(session_prefix))
+        progress_source = progress_sources.get(int(session_prefix)) if session_prefix.isdigit() else None
         source_file = (review.get("device_image", {}).get("source_name")
-                       or (progress_entry[0] if progress_entry else "")
+                       or progress_source
                        or review.get("device_image", {}).get("original", ""))
-        design_file = (review.get("design", {}).get("source_name")
-                       or (progress_entry[1] if progress_entry else "")
-                       or review.get("design", {}).get("original", ""))
         source_name = f"{session_key}/{source_file}" if source_file else session_key
-        design_name = f"{session_key}/{design_file}" if design_file and not design_file.startswith("Figma ") else design_file or session_key
-        review_status = review.get("review_status") or (progress_entry[2] if progress_entry else "") or (
-            f"待人工复核（含{len(findings)}条问题记录）" if findings else "待人工验收确认（当前无问题记录）"
-        )
-        preview = session / "side-by-side.png"
-        overlay_preview = session / "overlay.png"
-        coverage.append([
-            int(session_prefix) if session_prefix.isdigit() else "",
-            review.get("device", ""),
-            source_name,
-            review.get("page", ""),
-            design_name,
-            len(findings),
-            review_status,
-            preview.relative_to(batch_root).as_posix() if preview.is_file() else "未生成并排图",
-            overlay_preview.relative_to(batch_root).as_posix() if overlay_preview.is_file() else "未生成红色叠图",
-            session_key,
-            "",
-        ])
-        if preview.is_file():
-            coverage.cell(coverage.max_row, 8).hyperlink = preview.relative_to(batch_root).as_posix()
-        if overlay_preview.is_file():
-            coverage.cell(coverage.max_row, 9).hyperlink = overlay_preview.relative_to(batch_root).as_posix()
         if not findings:
             continue
         device_image = open_rgb(session / review["device_image"]["prepared"])
@@ -689,8 +624,6 @@ def generate_batch_report(batch_root: Path, destination: Path | None = None) -> 
             crop_path = crops_dir / f"{index:03d}-{hashlib.sha1(issue_id.encode('utf-8')).hexdigest()[:8]}.jpg"
             crop_annotated(device_image, finding.get("bbox") or finding.get("device_bbox"), display_id, crop_path)
 
-            page_group = finding.get("page_group") or display_id.split("-", 1)[0]
-            page = finding.get("page_state") or review.get("page", "")
             source_description = str(finding.get("description") or "待填写问题描述")
             values = {
                 "description": source_description,
@@ -737,63 +670,6 @@ def generate_batch_report(batch_root: Path, destination: Path | None = None) -> 
                     }
                 row += 1
 
-            bbox = finding.get("bbox") or finding.get("device_bbox") or {}
-            detail.append([
-                page_group,
-                display_id,
-                finding.get("device") or review.get("device") or "待填写",
-                page,
-                source_name,
-                design_name,
-                finding.get("category") or "",
-                finding.get("design_basis") or "",
-                finding.get("expected") or "",
-                finding.get("actual") or "",
-                finding.get("measurement") or "",
-                finding.get("recommendation") or "",
-                ", ".join(str(bbox.get(key, "")) for key in ("x", "y", "width", "height")),
-                crop_path.relative_to(batch_root).as_posix(),
-                session_key,
-            ])
-
-    for sequence, (source_file, design_ref, status, note) in sorted(progress_sources.items()):
-        if sequence in represented_sources:
-            continue
-        issue_ids = re.findall(r"\b[A-Z]{1,8}\d{0,3}-\d{1,3}\b", note)
-        if issue_ids:
-            status = f"待补截图证据（进度记录关联 {', '.join(issue_ids)}）"
-            note = f"进度文档记录此图的问题归入 {', '.join(issue_ids)}，但当前批次没有原始设备图和独立对照证据，未生成问题证据行。"
-        coverage.append([
-            sequence,
-            "",
-            source_file,
-            design_ref,
-            design_ref,
-            len(issue_ids),
-            status,
-            "未生成并排图",
-            "未生成红色叠图",
-            "未建立独立验收目录",
-            note,
-        ])
-
-    coverage_rows = []
-    for row_index in range(2, coverage.max_row + 1):
-        values = [coverage.cell(row_index, column).value for column in range(1, 12)]
-        links = {
-            column: coverage.cell(row_index, column).hyperlink.target
-            for column in (8, 9)
-            if coverage.cell(row_index, column).hyperlink
-        }
-        coverage_rows.append((values, links))
-    coverage_rows.sort(key=lambda record: (int(record[0][0]) if str(record[0][0]).isdigit() else 10**9))
-    if coverage.max_row > 1:
-        coverage.delete_rows(2, coverage.max_row - 1)
-    for values, links in coverage_rows:
-        coverage.append(values)
-        for column, link in links.items():
-            coverage.cell(coverage.max_row, column).hyperlink = link
-
     header_fill = PatternFill("solid", fgColor="263746")
     header_font = Font(color="FFFFFF", bold=True)
     thin_gray = Side(style="thin", color="D5DCE2")
@@ -819,31 +695,6 @@ def generate_batch_report(batch_root: Path, destination: Path | None = None) -> 
     if sheet.max_row >= 2:
         priority_validation.add(f"D2:D{sheet.max_row}")
         status_validation.add(f"E2:E{sheet.max_row}")
-
-    for cell in detail[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    for cells in detail.iter_rows(min_row=2):
-        for cell in cells:
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-    detail_widths = [16, 18, 16, 28, 32, 32, 18, 36, 36, 36, 26, 36, 22, 42, 36]
-    for index, width in enumerate(detail_widths, 1):
-        detail.column_dimensions[chr(64 + index)].width = width
-    detail.freeze_panes = "A2"
-    detail.auto_filter.ref = f"A1:O{max(detail.max_row, 1)}"
-
-    for cell in coverage[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    for cells in coverage.iter_rows(min_row=2):
-        for cell in cells:
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-    for index, width in enumerate([10, 16, 46, 30, 46, 16, 38, 48, 48, 36, 64], 1):
-        coverage.column_dimensions[chr(64 + index)].width = width
-    coverage.freeze_panes = "A2"
-    coverage.auto_filter.ref = f"A1:K{max(coverage.max_row, 1)}"
 
     with tempfile.NamedTemporaryFile(prefix="batch-report-", suffix=".xlsx", dir=destination.parent, delete=False) as temp:
         temporary_path = Path(temp.name)
