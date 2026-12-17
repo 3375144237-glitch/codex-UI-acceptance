@@ -880,6 +880,11 @@ def export_final_report(review_path: Path, destination: Path | None = None) -> P
     review = json.loads(review_path.read_text(encoding="utf-8"))
     if not isinstance(review, dict) or not isinstance(review.get("issues"), list):
         raise ValueError("正式导出需要包含已核实 issues 列表的 JSON。compare 生成的像素候选须先逐项核验。")
+    review_status = review.get("review_status")
+    if review_status == PENDING_ELEMENT_REVIEW:
+        raise ValueError("逐项验收尚未完成，不能生成正式验收表。")
+    if review_status == "部分验收" and not review["issues"]:
+        raise ValueError("部分验收且问题列表为空，需完成复核后再导出。")
     destination = destination or review_path.with_name(FINAL_FILENAME)
     if destination.suffix.lower() != ".xlsx":
         raise ValueError("输出文件扩展名须为 .xlsx。")

@@ -11,7 +11,8 @@
 - 默认交付 `验收问题.xlsx`，内含「验收问题」一张表。输入副本、归一图、叠图、`review.json`、覆盖进度和待确认文案归档在本地 `outputs/design-review/<日期>/<页面-设备>/`。`work/` 存临时分析与草稿。
 - Figma 中带 `Export` 导出设置或 `Slice` 切片范围的素材，按原设置或范围直接导出，不修改源稿或拆分图层。详见 Skill 的「设计稿中的图片素材」。
 - 同状态、同尺度下已确认的视觉差异和字体差异全部写入验收文档。像素差和几何重合度用于定位和测量，精确差值未知时按可见表现登记。字体核对实际渲染字形和字体属性，卡片分别核对可见外框、描边对齐和内容区。详见 Skill 的「逐元素验收」和「字体与描边核验」。
-- 首次交付前，由 Codex 按页面、状态和设备逐项检查，并从实际截图反查设计稿。核对覆盖清单、问题和证据，确认的差异全部进入第一份正式验收表。详见 Skill 的「首轮验收覆盖」。
+- 首次交付前，由 Codex 按页面、状态和设备逐项检查，并从实际截图反查设计稿。通过项保留在内部覆盖记录，正式问题表只列实际发现的视觉差异。首轮零问题时再做一遍独立复核；未完成逐项检查或仍有未处理候选时，不得以空表作为已验收结论。详见 Skill 的「首轮验收覆盖」。
+- 原因暂不明确的已确认差异，只描述截图中可见的差异，不猜测根因，问题状态标为「待修复」。最终回复用一句话概述检查范围、完成情况、问题数量和未验收范围，不另建验收结论文件。
 - 本项目设计稿以 720px 宽为 @2x 基准。REM 等比缩放设备图到 720px；PX 使用用户确认或直验采集时已核实的 @2x 目标宽度和截图倍率。缺少这些信息时按 Skill 记录未验收范围。
 
 ## 安卓 REM 复核示例
@@ -26,13 +27,14 @@
 - 截图处理和 Excel 导出使用 Python 3.9 或更新版本，以及 `requirements.txt` 中的 Pillow 和 openpyxl。macOS/Linux 用 `python3 -m venv .venv`，Windows 用 `py -3 -m venv .venv`。创建后执行 `.venv/bin/python -m pip install -r requirements.txt`，Windows 以 `.venv\Scripts\python.exe` 替换 `.venv/bin/python`。中文证据标注需要系统中文字体。
 - 用 Figma 链接验收时，接收方账号需要文件访问权限，需读取评论、注释和测量。原环境的 `~/.codex/bin/figma-comments` 及凭据在仓库外，可用有权限的 Figma 界面或评论工具。间距问题的备注证据来自 Figma Dev Mode。直验研发链接还需要可以访问目标页面并采集截图的浏览器，以及该页面要求的内网或登录权限。已有设计图和设备截图时可直接用于本地对比。
 
-首轮逐项核验完成后，将已确认且已合并的问题保存到 `review.json` 的 `issues` 列表。每项填写 `id`、`device`、`description`、`priority` 和局部对位证据图片路径 `evidence`。`status` 省略时为「待修复」。间距问题使用 `"category": "间距"`，有 Dev Mode 备注截图时填 `spacing_evidence`。图片相对路径以 JSON 所在目录为基准。完成验收且无确认问题时填写 `"issues": []`。
+首轮逐项核验及零问题时的二次复核均完成后，将已确认且已合并的问题保存到 `review.json` 的 `issues` 列表。每项填写 `id`、`device`、`description`、`priority` 和局部对位证据图片路径 `evidence`。`status` 省略时为「待修复」。间距问题使用 `"category": "间距"`，有 Dev Mode 备注截图时填 `spacing_evidence`。图片相对路径以 JSON 所在目录为基准。只有覆盖项全部闭合、候选逐项处理且复核仍无差异时，才填写 `"issues": []`。
 
 ```bash
 .venv/bin/python scripts/ui_review.py export --review outputs/design-review/YYYY-MM-DD/批次名称/review.json
 ```
 
 输出为 JSON 同目录的 `验收问题.xlsx`，其中只有「验收问题」一张表。可用 `--out` 指定新路径。交付前回读页签、六列表头、问题 ID 和证据。
+导出会拦截「待逐项验收」记录，以及状态为「部分验收」但 `issues` 为空的记录。若完整复核后确认为零问题，在最终回复中明确说明完成状态和零差异结论。
 
 ## 本地核查命令
 
