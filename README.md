@@ -20,9 +20,21 @@
 
 固定底栏、证书底图和捐出记录时间线在已覆盖截图里的可见叠放顺序与设计一致。键盘展开态缺少同状态设备截图，实际组件父子关系需要结合实现核对。
 
-## 使用命令
+## 研发环境与正式交付
 
-安装依赖：`.venv/bin/python -m pip install -r requirements.txt`。
+- 在 Codex 中打开仓库，读取 `.agents/skills/ui-design-review/SKILL.md` 和同目录的 `COPY-CLASSIFICATION.md`，按规则完成首轮验收。解压分享包时保留隐藏目录 `.agents`。单独运行 Python 命令可准备对比图、整理记录和导出表格。
+- 截图处理和 Excel 导出使用 Python 3.9 或更新版本，以及 `requirements.txt` 中的 Pillow 和 openpyxl。macOS/Linux 用 `python3 -m venv .venv`，Windows 用 `py -3 -m venv .venv`。创建后执行 `.venv/bin/python -m pip install -r requirements.txt`，Windows 以 `.venv\Scripts\python.exe` 替换 `.venv/bin/python`。中文证据标注需要系统中文字体。
+- 用 Figma 链接验收时，接收方账号需要文件访问权限，需读取评论、注释和测量。原环境的 `~/.codex/bin/figma-comments` 及凭据在仓库外，可用有权限的 Figma 界面或评论工具。间距问题的备注证据来自 Figma Dev Mode。直验研发链接还需要可以访问目标页面并采集截图的浏览器，以及该页面要求的内网或登录权限。已有设计图和设备截图时可直接用于本地对比。
+
+首轮逐项核验完成后，将已确认且已合并的问题保存到 `review.json` 的 `issues` 列表。每项填写 `id`、`device`、`description`、`priority` 和局部对位证据图片路径 `evidence`。`status` 省略时为「待修复」。间距问题使用 `"category": "间距"`，有 Dev Mode 备注截图时填 `spacing_evidence`。图片相对路径以 JSON 所在目录为基准。完成验收且无确认问题时填写 `"issues": []`。
+
+```bash
+.venv/bin/python scripts/ui_review.py export --review outputs/design-review/YYYY-MM-DD/批次名称/review.json
+```
+
+输出为 JSON 同目录的 `验收问题.xlsx`，其中只有「验收问题」一张表。可用 `--out` 指定新路径。交付前回读页签、六列表头、问题 ID 和证据。
+
+## 本地核查命令
 
 ```bash
 .venv/bin/python scripts/ui_review.py compare --design screenshots/design/page.png --device screenshots/device/page.png --mode rem --device-name "设备名" --page "首页/默认态" --out outputs/design-review/YYYY-MM-DD/首页-设备
@@ -34,15 +46,15 @@
 
 PX 截图不是设备自身 @2x 时，以用户确认或直验采集时已核实的倍率替换 `--already-2x` 为 `--screenshot-scale <倍率>`。直验页面先自行采集并保存截图，再传给 `compare`；此命令自身不访问 URL。长设计稿可给 `compare` 增加 `--design-y <设计稿@2x纵坐标>`。`compare` 每次只处理一组已配对图片；像素差异和整屏叠图仅作定位线索，结论须按 Skill 逐元素复核。
 
-命令生成的 `report.xlsx` 和批次汇总供本地核查。像素候选为零时仍逐元素核验。正式交付工作簿按 Skill 的「首轮验收覆盖」和「证据与交付」整理。
+`compare` 和 `report` 生成三表核查底稿 `report.xlsx`。`batch-report` 生成内部的 `问题验收汇总.xlsx`，页签为「验收记录」「问题详情」「截图清单」。即使像素候选为零，仍须逐项核验。
 
 ## 可选辅助脚本
 
-`label_evidence_header.py` 给证据图添加上方标题条；`add_review_note.py` 是工作簿副本的通用补图工具。正式验收表的备注仅嵌入间距问题对应的 Figma 研发模式真实截图，其他问题备注留空；文字、URL、节点 ID 和普通设计导出图不能替代。两脚本都需显式输出新文件，不覆盖来源；正式表格的创建与编辑仍使用当前电子表格 Skill。
+`label_evidence_header.py` 给证据图添加上方标题条。`add_review_note.py` 给工作簿副本补图。正式验收表的备注仅放间距问题对应的 Figma 研发模式真实截图，其他备注留空。
 
 ```bash
 .venv/bin/python scripts/label_evidence_header.py --input evidence/problem.png --output evidence/problem-labeled.png --label "问题说明"
-.venv/bin/python scripts/add_review_note.py --workbook 验收问题.xlsx --sheet 验收问题 --image evidence/figma-dev-spacing.png --image-cell G6 --output 验收问题-补图.xlsx
+.venv/bin/python scripts/add_review_note.py --workbook 验收问题.xlsx --sheet 验收问题 --image evidence/figma-dev-spacing.png --image-cell F2 --output 验收问题-补图.xlsx
 ```
 
 运行测试：`.venv/bin/python -m unittest discover -s tests -v`。

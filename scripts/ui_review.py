@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import tempfile
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,8 @@ from openpyxl.worksheet.datavalidation import DataValidation
 
 
 VISIBLE_HEADERS = ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"]
+FINAL_FILENAME = "验收问题.xlsx"
+FINAL_HEADERS = ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"]
 PRIORITIES = ["待评估", "P0", "P1", "P2", "P3"]
 STATUSES = ["待确认", "待修复", "修复中", "已修复", "不修复"]
 PENDING_ELEMENT_REVIEW = "待逐项验收"
@@ -609,6 +612,8 @@ def generate_batch_report(batch_root: Path, destination: Path | None = None) -> 
     if not review_paths:
         raise ValueError(f"批次目录中没有 review.json：{batch_root}")
     destination = destination or batch_root / "问题验收汇总.xlsx"
+    if destination.name == FINAL_FILENAME:
+        raise ValueError(f"批次汇总供内部核查。请运行 export 生成正式的 {FINAL_FILENAME}。")
     destination.parent.mkdir(parents=True, exist_ok=True)
     previous = _previous_fields(destination)
     progress_path = batch_root / "配对与进度.md"
@@ -856,6 +861,87 @@ def generate_batch_report(batch_root: Path, destination: Path | None = None) -> 
     return destination
 
 
+def _embed_export_image(sheet, cell: str, base: Path, source: str, max_width: int) -> int:
+    path = base / source
+    with Image.open(path) as image:
+        if image.format not in {"PNG", "JPEG"}:
+            raise ValueError(f"证据图片 {path} 须为 PNG 或 JPEG。")
+        image.verify()
+    embedded = SheetImage(str(path))
+    scale = min(1, max_width / embedded.width, 440 / embedded.height)
+    embedded.width = max(1, round(embedded.width * scale))
+    embedded.height = max(1, round(embedded.height * scale))
+    sheet.add_image(embedded, cell)
+    return embedded.height
+
+
+def export_final_report(review_path: Path, destination: Path | None = None) -> Path:
+    """Export the confirmed, deduplicated issues recorded after element review."""
+    review = json.loads(review_path.read_text(encoding="utf-8"))
+    if not isinstance(review, dict) or not isinstance(review.get("issues"), list):
+        raise ValueError("正式导出需要包含已核实 issues 列表的 JSON。compare 生成的像素候选须先逐项核验。")
+    destination = destination or review_path.with_name(FINAL_FILENAME)
+    if destination.suffix.lower() != ".xlsx":
+        raise ValueError("输出文件扩展名须为 .xlsx。")
+    if destination.exists():
+        raise ValueError(f"输出文件 {destination} 已存在，请为本次导出指定新文件。")
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "验收问题"
+    sheet.append(FINAL_HEADERS)
+    issue_ids = set()
+    for row, issue in enumerate(review["issues"], 2):
+        if not isinstance(issue, dict):
+            raise ValueError(f"第 {row - 1} 项须为问题对象。")
+        if issue.get("kind") == "像素差异候选" or issue.get("status") == "待确认":
+            raise ValueError(f"第 {row - 1} 项尚待确认，请先完成核验。")
+        for field in ("id", "device", "description", "priority", "evidence"):
+            if not isinstance(issue.get(field), str) or not issue[field].strip():
+                raise ValueError(f"第 {row - 1} 项缺少 {field}。")
+        issue_id = issue["id"].strip()
+        if issue_id in issue_ids:
+            raise ValueError(f"问题 ID {issue_id} 重复。同一问题应先合并为一行。")
+        issue_ids.add(issue_id)
+        if issue["priority"] not in PRIORITIES[1:]:
+            raise ValueError(f"问题 {issue_id} 的优先级须为 P0 至 P3。")
+        status = issue.get("status") or "待修复"
+        if status not in STATUSES[1:]:
+            raise ValueError(f"问题 {issue_id} 的验收状态无法识别。")
+        note_image = issue.get("spacing_evidence")
+        if note_image and (issue.get("category") != "间距" or not isinstance(note_image, str)):
+            raise ValueError(f"问题 {issue_id} 的备注仅接受间距问题的 Figma 研发模式截图路径。")
+        sheet.append([issue["device"], None, f"{issue_id} {issue['description']}", issue["priority"], status, None])
+        sheet.cell(row, 1).data_type = "s"
+        image_height = _embed_export_image(sheet, f"B{row}", review_path.parent, issue["evidence"], 360)
+        if note_image:
+            image_height = max(image_height, _embed_export_image(sheet, f"F{row}", review_path.parent, note_image, 260))
+        sheet.row_dimensions[row].height = max(64, (image_height + 8) * 0.75)
+    for cell in sheet[1]:
+        cell.fill = PatternFill("solid", fgColor="263746")
+        cell.font = Font(color="FFFFFF", bold=True)
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    for cells in sheet.iter_rows(min_row=2, max_col=6):
+        for cell in cells:
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+    sheet.row_dimensions[1].height = 25
+    for column, width in zip("ABCDEF", (18, 54, 56, 12, 14, 40)):
+        sheet.column_dimensions[column].width = width
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = f"A1:F{sheet.max_row}"
+    with BytesIO() as buffer:
+        workbook.save(buffer)
+        buffer.seek(0)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("xb") as handle:
+            try:
+                shutil.copyfileobj(buffer, handle)
+            except OSError:
+                handle.close()
+                destination.unlink()
+                raise
+    return destination
+
+
 def load_review(session: Path) -> dict[str, Any]:
     path = session / "review.json"
     if not path.exists():
@@ -890,9 +976,12 @@ def build_parser() -> argparse.ArgumentParser:
     report = commands.add_parser("report", help="根据 review.json 重建可编辑 Excel")
     report.add_argument("--session", required=True, help="compare 创建的验收目录")
     report.add_argument("--previous-report", help="从其他验收表带入相同问题ID的手动字段")
-    batch_report = commands.add_parser("batch-report", help="将本批次各页面问题合并为一份可编辑 Excel")
+    batch_report = commands.add_parser("batch-report", help="生成三张工作表的内部批次核查汇总")
     batch_report.add_argument("--root", required=True, help="包含多个页面验收目录的批次目录")
     batch_report.add_argument("--out", help="汇总表输出路径；默认写入批次目录/问题验收汇总.xlsx")
+    export = commands.add_parser("export", help="从已核实的问题导出单工作表的正式验收文档")
+    export.add_argument("--review", required=True, type=Path, help="含已核实 issues 列表的 JSON")
+    export.add_argument("--out", type=Path, help=f"输出路径，默认写入 JSON 同目录下的 {FINAL_FILENAME}")
     return parser
 
 
@@ -930,9 +1019,12 @@ def main(argv: list[str] | None = None) -> int:
             review = load_review(session)
             destination = generate_report(session, review, args.previous_report)
             print(f"本地核查表已更新：{destination}")
-        else:
+        elif args.command == "batch-report":
             destination = generate_batch_report(Path(args.root), Path(args.out) if args.out else None)
             print(f"本地核查用批次汇总已生成：{destination}")
+        else:
+            destination = export_final_report(args.review, args.out)
+            print(f"正式验收文档已生成：{destination}")
         return 0
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
         print(f"错误：{error}", file=sys.stderr)

@@ -240,6 +240,7 @@ class WorkbookTests(unittest.TestCase):
 
             report = ui_review.generate_batch_report(root)
             workbook = load_workbook(report)
+            self.assertEqual(workbook.sheetnames, ["验收记录", "问题详情", "截图清单"])
             sheet = workbook["验收记录"]
             self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)], ui_review.VISIBLE_HEADERS)
             self.assertEqual(sheet.max_row, 3)
@@ -327,6 +328,54 @@ class WorkbookTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "共享问题 P01-01"):
                 ui_review.generate_batch_report(root)
             self.assertEqual(load_workbook(report)["验收记录"].cell(2, 6).value, "保留人工备注")
+
+
+class FinalExportTests(unittest.TestCase):
+    def test_cli_exports_only_confirmed_issues_in_one_six_column_sheet(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            Image.new("RGB", (360, 120), "white").save(root / "evidence.png")
+            Image.new("RGB", (120, 90), "white").save(root / "spacing.png")
+            review = root / "review.json"
+            review.write_text(json.dumps({
+                "findings": [{"id": "candidate"}],
+                "issues": [
+                    {"id": "P01-01", "device": "IOS", "description": "按钮偏下", "priority": "P1",
+                     "category": "间距", "evidence": "evidence.png", "spacing_evidence": "spacing.png"},
+                    {"id": "P01-02", "device": "安卓", "description": "数字字形不同", "priority": "P0",
+                     "evidence": "evidence.png", "status": "修复中"},
+                ],
+            }), encoding="utf-8")
+            self.assertEqual(ui_review.main(["export", "--review", str(review)]), 0)
+            destination = root / "验收问题.xlsx"
+            workbook = load_workbook(destination)
+            self.assertEqual(workbook.sheetnames, ["验收问题"])
+            sheet = workbook.active
+            self.assertEqual((sheet.max_row, sheet.max_column), (3, 6))
+            self.assertEqual(
+                [cell.value for cell in sheet[1]],
+                ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"],
+            )
+            self.assertEqual([sheet["C2"].value, sheet["C3"].value], ["P01-01 按钮偏下", "P01-02 数字字形不同"])
+            self.assertEqual([sheet["E2"].value, sheet["E3"].value], ["待修复", "修复中"])
+            self.assertEqual([(image.anchor._from.col, image.anchor._from.row) for image in sheet._images],
+                             [(1, 1), (5, 1), (1, 2)])
+            with self.assertRaisesRegex(ValueError, "已存在"):
+                ui_review.export_final_report(review)
+
+    def test_export_rejects_candidate_only_input_but_accepts_an_empty_review(self):
+        with tempfile.TemporaryDirectory() as temp:
+            review = Path(temp) / "review.json"
+            review.write_text('{"findings":[]}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "已核实 issues"):
+                ui_review.export_final_report(review)
+            self.assertFalse(review.with_name("验收问题.xlsx").exists())
+            review.write_text('{"issues":[]}', encoding="utf-8")
+            workbook = load_workbook(ui_review.export_final_report(review))
+            self.assertEqual(workbook.sheetnames, ["验收问题"])
+            self.assertEqual(workbook.active.max_row, 1)
+            with self.assertRaisesRegex(ValueError, "请运行 export"):
+                ui_review.generate_batch_report(review.parent, review.with_name("验收问题.xlsx"))
 
 
 class WorkflowTests(unittest.TestCase):
