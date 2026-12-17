@@ -24,6 +24,7 @@ from openpyxl.worksheet.datavalidation import DataValidation
 VISIBLE_HEADERS = ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"]
 PRIORITIES = ["待评估", "P0", "P1", "P2", "P3"]
 STATUSES = ["待确认", "待修复", "修复中", "已修复", "不修复"]
+PENDING_ELEMENT_REVIEW = "待逐项验收"
 OVERLAY_ALIGNMENTS = ("left", "right", "center")
 OVERLAY_OPACITY = 0.5
 RED = (210, 36, 47)
@@ -133,7 +134,7 @@ def difference_candidates(
             {
                 "id": issue_id,
                 "device": "",
-                "description": "像素差异候选，待人工确认；差异本身不等于缺陷。",
+                "description": "像素差异候选，待对照设计稿核验。",
                 "priority": "待评估",
                 "status": "待确认",
                 "remarks": "",
@@ -381,7 +382,7 @@ def prepare_session(args: argparse.Namespace) -> Path:
         "page": args.page or "待填写",
         "device": args.device_name or "待填写",
         "mode": args.mode.upper(),
-        "review_status": "待人工复核",
+        "review_status": PENDING_ELEMENT_REVIEW,
         "coordinate_unit": "处理后设备截图 @2x 像素坐标",
         "design": {
             "original": str(design_copy.relative_to(session)),
@@ -401,7 +402,7 @@ def prepare_session(args: argparse.Namespace) -> Path:
         "overlay": overlay,
         "automatic_pixel_comparison": comparable,
         "comparison_note": (
-            "两图尺寸相同，差异图仅用于定位候选；每项仍需依据设计规则人工确认。"
+            "两图尺寸相同，差异图用于定位候选。全页仍须对照设计稿逐项验收。"
             if comparable else "图像尺寸不同，未执行自动像素差异比较；已生成左/右/居中红色叠图，设备图保持比例并按设计稿画布边界裁切。"
         ),
         "findings": candidates,
@@ -574,6 +575,8 @@ def generate_report(session: Path, review: dict[str, Any], previous_report: str 
         ("红色图层透明度", f"{round(review.get('overlay', {}).get('opacity', OVERLAY_OPACITY) * 100)}%"),
         ("各锚点横向偏移（@2x像素）", str(review.get("overlay", {}).get("x_offsets", {}))),
         ("差异比较", review.get("comparison_note", "")),
+        ("逐项验收进度", review.get("review_status") or PENDING_ELEMENT_REVIEW),
+        ("用途", "本地核查用。完成首轮覆盖核对后，按验收规则整理正式验收表。"),
     ]
     for row in info_rows:
         info.append(list(row))
@@ -598,7 +601,7 @@ def generate_report(session: Path, review: dict[str, Any], previous_report: str 
 
 
 def generate_batch_report(batch_root: Path, destination: Path | None = None) -> Path:
-    """Combine confirmed shared issues while retaining evidence for each screenshot."""
+    """Summarize local review records while retaining evidence for each screenshot."""
     batch_root = batch_root.resolve()
     if not batch_root.is_dir():
         raise ValueError(f"批次目录不存在：{batch_root}")
@@ -653,9 +656,7 @@ def generate_batch_report(batch_root: Path, destination: Path | None = None) -> 
                        or review.get("design", {}).get("original", ""))
         source_name = f"{session_key}/{source_file}" if source_file else session_key
         design_name = f"{session_key}/{design_file}" if design_file and not design_file.startswith("Figma ") else design_file or session_key
-        review_status = review.get("review_status") or (progress_entry[2] if progress_entry else "") or (
-            f"待人工复核（含{len(findings)}条问题记录）" if findings else "待人工验收确认（当前无问题记录）"
-        )
+        review_status = review.get("review_status") or (progress_entry[2] if progress_entry else "") or PENDING_ELEMENT_REVIEW
         preview = session / "side-by-side.png"
         overlay_preview = session / "overlay.png"
         coverage.append([
@@ -868,7 +869,7 @@ def load_review(session: Path) -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="移动端 Figma/App 截图准备、差异定位与可编辑验收报告")
     commands = parser.add_subparsers(dest="command", required=True)
-    compare = commands.add_parser("compare", help="归一截图并创建首轮验收目录")
+    compare = commands.add_parser("compare", help="归一截图并准备逐项验收所需的对比图和候选")
     compare.add_argument("--design", required=True, help="Figma @2x 设计稿图片")
     compare.add_argument("--device", required=True, help="用户手动提供的设备原始截图")
     compare.add_argument("--mode", choices=["rem", "px"], required=True, help="按项目约定指定实现方式")
@@ -902,13 +903,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "compare":
             session = prepare_session(args)
             print(f"验收目录：{session}")
-            print(f"可编辑报告：{session / 'report.xlsx'}")
-            print(f"问题清单：{session / 'review.json'}")
+            print(f"本地核查表：{session / 'report.xlsx'}")
+            print(f"验收记录：{session / 'review.json'}")
             review = load_review(session)
             if review["automatic_pixel_comparison"]:
-                print(f"差异候选：{len(review['findings'])} 项。请人工确认后补充说明。")
+                print(f"像素差异候选：{len(review['findings'])} 项。")
             else:
-                print("两图尺寸不同，已生成三种红色叠图和并排图；未运行自动像素差异比较，请按适配规则人工复核。")
+                print("两图尺寸不同，已生成三种红色叠图和并排图。")
+            print("逐项验收尚未完成。按验收规则检查全页并完成首轮覆盖核对后再交付。")
         elif args.command == "align":
             session = Path(args.session)
             review = load_review(session)
@@ -927,10 +929,10 @@ def main(argv: list[str] | None = None) -> int:
             session = Path(args.session)
             review = load_review(session)
             destination = generate_report(session, review, args.previous_report)
-            print(f"可编辑报告已更新：{destination}")
+            print(f"本地核查表已更新：{destination}")
         else:
             destination = generate_batch_report(Path(args.root), Path(args.out) if args.out else None)
-            print(f"批次问题汇总表已生成：{destination}")
+            print(f"本地核查用批次汇总已生成：{destination}")
         return 0
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
         print(f"错误：{error}", file=sys.stderr)

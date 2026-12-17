@@ -413,9 +413,11 @@ class WorkflowTests(unittest.TestCase):
             with Image.open(session / "design-prepared.png") as prepared_design:
                 self.assertEqual(prepared_design.size, (720, 300))
             self.assertEqual(len(review["findings"]), 0)
+            self.assertEqual(review["review_status"], "待逐项验收")
             info = load_workbook(session / "report.xlsx")["验收信息"]
             self.assertEqual(info.cell(6, 1).value, "设计稿参考区段（@2x坐标）")
             self.assertIn("'y': 250", info.cell(6, 2).value)
+            self.assertEqual(dict(info.values)["逐项验收进度"], "待逐项验收")
 
     def test_long_design_crop_out_of_bounds_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
