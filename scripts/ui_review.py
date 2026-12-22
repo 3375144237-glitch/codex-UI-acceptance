@@ -21,6 +21,11 @@ from openpyxl.drawing.image import Image as SheetImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.datavalidation import DataValidation
 
+if __package__:
+    from .asset_review import find_asset_markers, validate_asset_review
+else:
+    from asset_review import find_asset_markers, validate_asset_review
+
 
 VISIBLE_HEADERS = ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"]
 FINAL_FILENAME = "验收问题.xlsx"
@@ -885,6 +890,7 @@ def export_final_report(review_path: Path, destination: Path | None = None) -> P
         raise ValueError("逐项验收尚未完成，不能生成正式验收表。")
     if review_status == "部分验收" and not review["issues"]:
         raise ValueError("部分验收且问题列表为空，需完成复核后再导出。")
+    validate_asset_review(review, review_path.parent)
     destination = destination or review_path.with_name(FINAL_FILENAME)
     if destination.suffix.lower() != ".xlsx":
         raise ValueError("输出文件扩展名须为 .xlsx。")
@@ -984,6 +990,11 @@ def build_parser() -> argparse.ArgumentParser:
     batch_report = commands.add_parser("batch-report", help="生成三张工作表的内部批次核查汇总")
     batch_report.add_argument("--root", required=True, help="包含多个页面验收目录的批次目录")
     batch_report.add_argument("--out", help="汇总表输出路径；默认写入批次目录/问题验收汇总.xlsx")
+    list_assets = commands.add_parser("list-assets", help="从完整 Figma 画布树清点目标画板的切图标记")
+    list_assets.add_argument("--snapshot", required=True, type=Path, help="Figma CANVAS 对象 JSON")
+    list_assets.add_argument("--frame-id", required=True, help="目标设计画板节点 ID")
+    check_assets = commands.add_parser("check-assets", help="交付实现前核对 Figma 导出与 Slice 素材")
+    check_assets.add_argument("--review", required=True, type=Path, help="包含 asset_review 的 JSON")
     export = commands.add_parser("export", help="从已核实的问题导出单工作表的正式验收文档")
     export.add_argument("--review", required=True, type=Path, help="含已核实 issues 列表的 JSON")
     export.add_argument("--out", type=Path, help=f"输出路径，默认写入 JSON 同目录下的 {FINAL_FILENAME}")
@@ -1004,7 +1015,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"像素差异候选：{len(review['findings'])} 项。")
             else:
                 print("两图尺寸不同，已生成三种红色叠图和并排图。")
-            print("逐项验收尚未完成。按验收规则检查全页并完成首轮覆盖核对后再交付。")
+            print("逐项验收尚未完成。请核对全页并完成 asset_review 切图清点后再交付。")
         elif args.command == "align":
             session = Path(args.session)
             review = load_review(session)
@@ -1027,6 +1038,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "batch-report":
             destination = generate_batch_report(Path(args.root), Path(args.out) if args.out else None)
             print(f"本地核查用批次汇总已生成：{destination}")
+        elif args.command == "list-assets":
+            page = json.loads(args.snapshot.read_text(encoding="utf-8"))
+            marked = find_asset_markers(page, args.frame_id)
+            print(json.dumps([{"node_id": key, "formats": value[0]} for key, value in marked.items()],
+                             ensure_ascii=False, indent=2))
+        elif args.command == "check-assets":
+            review = json.loads(args.review.read_text(encoding="utf-8"))
+            scopes, markers = validate_asset_review(review, args.review.parent, implementation=True)
+            print(f"已核对 {scopes} 个范围和 {markers} 个导出或 Slice 标记。")
         else:
             destination = export_final_report(args.review, args.out)
             print(f"正式验收文档已生成：{destination}")

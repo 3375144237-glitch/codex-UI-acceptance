@@ -331,6 +331,20 @@ class WorkbookTests(unittest.TestCase):
 
 
 class FinalExportTests(unittest.TestCase):
+    @staticmethod
+    def empty_asset_review(root):
+        page = {
+            "id": "p", "type": "CANVAS", "children": [{
+                "id": "f", "type": "FRAME", "children": [],
+                "absoluteBoundingBox": {"x": 0, "y": 0, "width": 50, "height": 50},
+            }],
+        }
+        (root / "design.json").write_text(json.dumps(page), encoding="utf-8")
+        return {"scopes": [{
+            "scope": "示例页", "source_status": "scanned",
+            "snapshot": "design.json", "frame_id": "f", "checks": [],
+        }]}
+
     def test_cli_exports_only_confirmed_issues_in_one_six_column_sheet(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -338,6 +352,7 @@ class FinalExportTests(unittest.TestCase):
             Image.new("RGB", (120, 90), "white").save(root / "spacing.png")
             review = root / "review.json"
             review.write_text(json.dumps({
+                "asset_review": self.empty_asset_review(root),
                 "findings": [{"id": "candidate"}],
                 "issues": [
                     {"id": "P01-01", "device": "IOS", "description": "按钮偏下", "priority": "P1",
@@ -371,6 +386,12 @@ class FinalExportTests(unittest.TestCase):
                 ui_review.export_final_report(review)
             self.assertFalse(review.with_name("验收问题.xlsx").exists())
             review.write_text('{"issues":[]}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "asset_review.scopes"):
+                ui_review.export_final_report(review)
+            self.assertFalse(review.with_name("验收问题.xlsx").exists())
+            review.write_text(json.dumps({
+                "issues": [], "asset_review": self.empty_asset_review(review.parent),
+            }), encoding="utf-8")
             workbook = load_workbook(ui_review.export_final_report(review))
             self.assertEqual(workbook.sheetnames, ["验收问题"])
             self.assertEqual(workbook.active.max_row, 1)
