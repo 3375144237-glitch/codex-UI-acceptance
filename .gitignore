@@ -11,3 +11,6 @@ screenshots/device/*
 screenshots/design/*
 !screenshots/design/.gitkeep
 config/local.yaml
+copy-registry.json
+review.json
+*.xlsx

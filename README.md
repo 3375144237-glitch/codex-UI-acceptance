@@ -13,13 +13,7 @@
 - 同状态、同尺度下已确认的视觉差异和字体差异全部写入验收文档。像素差和几何重合度用于定位和测量，精确差值未知时按可见表现登记。字体核对实际渲染字形和字体属性，卡片分别核对可见外框、描边对齐和内容区。详见 Skill 的「逐元素验收」和「字体与描边核验」。
 - 首次交付前，由 Codex 按页面、状态和设备逐项检查，并从实际截图反查设计稿。通过项保留在内部覆盖记录，正式问题表只列实际发现的视觉差异。首轮零问题时再做一遍独立复核；未完成逐项检查或仍有未处理候选时，不得以空表作为已验收结论。详见 Skill 的「首轮验收覆盖」。
 - 原因暂不明确的已确认差异，只描述截图中可见的差异，不猜测根因，问题状态标为「待修复」。最终回复用一句话概述检查范围、完成情况、问题数量和未验收范围，不另建验收结论文件。
-- 本项目设计稿以 720px 宽为 @2x 基准。REM 等比缩放设备图到 720px；PX 使用用户确认或直验采集时已核实的 @2x 目标宽度和截图倍率。缺少这些信息时按 Skill 记录未验收范围。
-
-## 安卓 REM 复核示例
-
-复核 9 张截图后补录 6 项，给原有的双按钮布局问题补充了间距数据，合并重复项后共 11 项。将设备图转换到 sRGB 后，原先疑似偏色的主按钮填色与设计一致。同底色取样确认弹窗黑色遮罩约为 60%，设计为 70%。以面板顶边对位后，确认标题、说明和换算卡偏下，卡内两列向外偏。证书称呼通过对照相同字形确认偏小。
-
-固定底栏、证书底图和捐出记录时间线在已覆盖截图里的可见叠放顺序与设计一致。键盘展开态缺少同状态设备截图，实际组件父子关系需要结合实现核对。
+- 先核实本轮设计导出为约定的 @2x 基准。REM 将设备图等比缩放至该设计图的实际宽度。PX 使用已核实的设备 @2x 目标宽度及截图倍率。缺少依据时按 Skill 记录未验收范围。
 
 ## 研发环境与正式交付
 
@@ -56,13 +50,13 @@
 
 ```bash
 .venv/bin/python scripts/ui_review.py compare --design screenshots/design/page.png --device screenshots/device/page.png --mode rem --device-name "设备名" --page "首页/默认态" --out outputs/design-review/YYYY-MM-DD/首页-设备
-.venv/bin/python scripts/ui_review.py compare --design screenshots/design/page.png --device screenshots/device/page.png --mode px --target-width 720 --already-2x --device-name "设备名" --page "首页/默认态" --out outputs/design-review/YYYY-MM-DD/首页-设备
+.venv/bin/python scripts/ui_review.py compare --design screenshots/design/page.png --device screenshots/device/page.png --mode px --target-width 780 --already-2x --device-name "设备名" --page "首页/默认态" --out outputs/design-review/YYYY-MM-DD/首页-设备
 .venv/bin/python scripts/ui_review.py align --session outputs/design-review/YYYY-MM-DD/首页-设备 --alignment left --offset-y 0
 .venv/bin/python scripts/ui_review.py report --session outputs/design-review/YYYY-MM-DD/首页-设备
 .venv/bin/python scripts/ui_review.py batch-report --root outputs/design-review/YYYY-MM-DD/批次名称
 ```
 
-PX 截图不是设备自身 @2x 时，以用户确认或直验采集时已核实的倍率替换 `--already-2x` 为 `--screenshot-scale <倍率>`。直验页面先自行采集并保存截图，再传给 `compare`；此命令自身不访问 URL。长设计稿可给 `compare` 增加 `--design-y <设计稿@2x纵坐标>`。`compare` 每次只处理一组已配对图片；像素差异和整屏叠图仅作定位线索，结论须按 Skill 逐元素复核。
+命令里的 780 是示例，请换成本轮已核实的设备 @2x 宽度。PX 截图不是设备自身 @2x 时，将 `--already-2x` 换为 `--screenshot-scale <已核实的倍率>`。直验页面先自行采集并保存截图，再传给 `compare`。此命令自身不访问 URL。长设计稿可用 `--design-y <设计稿@2x纵坐标>`。`compare` 每次处理一组已配对图片。像素差异和整屏叠图仅作定位线索，结论须按 Skill 逐元素复核。
 
 `compare` 和 `report` 生成三表核查底稿 `report.xlsx`。`batch-report` 生成内部的 `问题验收汇总.xlsx`，页签为「验收记录」「问题详情」「截图清单」。即使像素候选为零，仍须逐项核验。
 

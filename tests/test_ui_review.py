@@ -13,10 +13,10 @@ import ui_review
 
 
 class NormalizeTests(unittest.TestCase):
-    def test_rem_resizes_to_720_and_keeps_aspect_ratio(self):
-        image = Image.new("RGB", (1440, 2880), "white")
-        result, info = ui_review.normalize_device(image, "rem", None, None, False)
-        self.assertEqual(result.size, (720, 1440))
+    def test_rem_resizes_to_design_width_and_keeps_aspect_ratio(self):
+        image = Image.new("RGB", (1500, 3000), "white")
+        result, info = ui_review.normalize_device(image, "rem", 750, None, False)
+        self.assertEqual(result.size, (750, 1500))
         self.assertEqual(info["mode"], "REM")
 
     def test_px_already_two_x_is_not_resized(self):
@@ -419,15 +419,30 @@ class FinalExportTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_px_keeps_distinct_design_and_device_widths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            design, device, output = base / "design.png", base / "screen.png", base / "review"
+            Image.new("RGB", (800, 60), "white").save(design)
+            Image.new("RGB", (780, 60), "white").save(device)
+            status = ui_review.main(["compare", "--design", str(design), "--device", str(device),
+                                     "--mode", "px", "--target-width", "780", "--already-2x",
+                                     "--out", str(output)])
+            self.assertEqual(status, 0)
+            review = json.loads((output / "review.json").read_text(encoding="utf-8"))
+            self.assertEqual(review["design"]["size"], [800, 60])
+            self.assertEqual(review["device_image"]["size"], [780, 60])
+            self.assertFalse(review["automatic_pixel_comparison"])
+
     def test_compare_command_preserves_sources_and_generates_report(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             design_path = base / "design.png"
             device_path = base / "device.png"
             output = base / "review"
-            design = Image.new("RGB", (720, 360), "white")
-            device = design.copy()
-            ImageDraw.Draw(device).rectangle((250, 180, 275, 205), fill="black")
+            design = Image.new("RGB", (750, 360), "white")
+            device = Image.new("RGB", (375, 180), "white")
+            ImageDraw.Draw(device).rectangle((125, 90, 137, 102), fill="black")
             design.save(design_path)
             device.save(device_path)
             original_device_bytes = device_path.read_bytes()
@@ -447,6 +462,7 @@ class WorkflowTests(unittest.TestCase):
             session = ui_review.prepare_session(args)
             review = json.loads((session / "review.json").read_text(encoding="utf-8"))
             self.assertTrue(review["automatic_pixel_comparison"])
+            self.assertEqual(review["device_image"]["size"], [750, 360])
             self.assertGreaterEqual(len(review["findings"]), 1)
             self.assertTrue((session / "report.xlsx").exists())
             self.assertTrue((session / "device-red-layer.png").exists())

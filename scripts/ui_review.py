@@ -73,7 +73,8 @@ def normalize_device(
 ) -> tuple[Image.Image, dict[str, Any]]:
     source_width, source_height = image.size
     if mode == "rem":
-        target_width = 720
+        if target_width is None or target_width <= 0:
+            raise ValueError("REM 模式需要本轮设计图的有效宽度。")
         target_height = max(1, round(source_height * target_width / source_width))
         normalized = image.resize((target_width, target_height), Image.Resampling.LANCZOS)
         return normalized, {
@@ -81,7 +82,7 @@ def normalize_device(
             "source_size": [source_width, source_height],
             "prepared_size": list(normalized.size),
             "scale": round(target_width / source_width, 8),
-            "rule": "按宽度等比缩放至720px",
+            "rule": f"等比缩放至本轮设计图宽度 {target_width}px",
         }
 
     if target_width is None or target_width <= 0:
@@ -329,21 +330,16 @@ def _save_preview(session: Path, design: Image.Image, device: Image.Image) -> tu
     return True, candidates
 
 
-def _validate_design_width(design: Image.Image, mode: str) -> None:
-    if design.width != 720:
-        raise ValueError(f"设计稿应为约定的@2x宽720px，当前为{design.width}px；请先确认设计导出规格。")
-
-
 def prepare_session(args: argparse.Namespace) -> Path:
     design_path, device_path, session = Path(args.design), Path(args.device), Path(args.out)
     if session.exists() and any(session.iterdir()):
         raise ValueError(f"输出目录非空：{session}。每轮截图请使用新的验收目录，以免覆盖原始证据。")
     session.mkdir(parents=True, exist_ok=True)
     design_source = open_rgb(design_path)
-    _validate_design_width(design_source, args.mode)
     device_source = open_rgb(device_path)
+    target_width = design_source.width if args.mode == "rem" else args.target_width
     device, scale_info = normalize_device(
-        device_source, args.mode, args.target_width, args.screenshot_scale, args.already_2x
+        device_source, args.mode, target_width, args.screenshot_scale, args.already_2x
     )
     design_y = getattr(args, "design_y", None)
     if design_y is None:
