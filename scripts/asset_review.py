@@ -37,8 +37,7 @@ def _contains(outer, inner):
     return outer[0] <= inner[0] <= inner[2] <= outer[2] and outer[1] <= inner[1] <= inner[3] <= outer[3]
 
 
-def find_asset_markers(page, frame_id):
-    """Find marked nodes in the frame and visible Slice layers crossing it on the canvas."""
+def index_canvas(page, frame_id):
     if not isinstance(page, dict) or page.get("type") != "CANVAS" or not isinstance(page.get("children"), list):
         raise ValueError("需要完整的 Figma CANVAS 图层树，包括画板外的 Slice。")
     nodes = {}
@@ -63,7 +62,18 @@ def find_asset_markers(page, frame_id):
     frame = nodes.get(frame_id)
     if not frame or frame is page or not visible[frame_id]:
         raise ValueError(f"找不到可见的目标画板 {frame_id}。")
-    frame_bounds = _bounds(frame)
+    return nodes, ancestry, visible
+
+
+def visible_frame_nodes(page, frame_id):
+    nodes, ancestry, visible = index_canvas(page, frame_id)
+    return {key for key in nodes if visible[key] and (key == frame_id or frame_id in ancestry[key])}
+
+
+def find_asset_markers(page, frame_id):
+    """Find marked nodes in the frame and visible Slice layers crossing it on the canvas."""
+    nodes, ancestry, visible = index_canvas(page, frame_id)
+    frame_bounds = _bounds(nodes[frame_id])
     marked = {}
     slices = {}
     for node_id, node in nodes.items():

@@ -1,0 +1,175 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from openpyxl import Workbook, load_workbook
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from ui_review import FINAL_HEADERS, export_final_report, main
+from review_checks import validate_fix
+
+
+class ReviewChecksTests(unittest.TestCase):
+    scope = "首页 / 默认态 / iPhone"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.path = self.root / "review.json"
+        for name, color in (("design", "white"), ("before", "gray"), ("after", "white")):
+            Image.new("RGB", (30, 30), color).save(self.root / f"{name}.png")
+        tree = {"id": "page", "type": "CANVAS", "children": [{
+            "id": "frame", "type": "FRAME",
+            "absoluteBoundingBox": {"x": 0, "y": 0, "width": 30, "height": 30},
+            "children": [{"id": node, "type": "TEXT"} for node in ("text-1", "text-2", "neighbor")],
+        }]}
+        (self.root / "page.json").write_text(json.dumps(tree), encoding="utf-8")
+        self.review = {
+            "review_status": "已验收",
+            "asset_review": {"scopes": [{"scope": self.scope, "source_status": "scanned",
+                "snapshot": "page.json", "frame_id": "frame", "checks": []}]},
+            "issues": [self.issue("P-01")],
+            "coverage": [self.item(node, "P-01" if node.startswith("text") else None)
+                         for node in ("frame", "text-1", "text-2", "neighbor")],
+        }
+
+    @staticmethod
+    def ref(name):
+        return {"image": f"{name}.png", "bbox": [0, 0, 12, 9]}
+
+    @staticmethod
+    def issue(issue_id):
+        return {"id": issue_id, "description": "字号有差异", "priority": "P1",
+                "device": "IOS", "evidence": "before.png"}
+
+    def item(self, node, issue=None):
+        row = {"scope": self.scope, "node_id": node, "result": "差异" if issue else "通过",
+               "note": "已看原图并核对字形与边界", "design": self.ref("design"), "actual": self.ref("before")}
+        return dict(row, issue_id=issue) if issue else row
+
+    def save(self):
+        self.path.write_text(json.dumps(self.review), encoding="utf-8")
+
+    def test_missing_node_or_default_pass_without_evidence_blocks_export(self):
+        omitted = self.review["coverage"].pop()
+        self.save()
+        with self.assertRaisesRegex(ValueError, "未逐项覆盖.*neighbor"):
+            export_final_report(self.path)
+        self.review["coverage"].append(omitted)
+        omitted.pop("actual")
+        self.save()
+        with self.assertRaisesRegex(ValueError, "neighbor.*actual"):
+            export_final_report(self.path)
+        omitted["actual"] = dict(self.ref("before"), bbox=[28, 1, 12, 9])
+        self.save()
+        with self.assertRaisesRegex(ValueError, "超出原图范围"):
+            export_final_report(self.path)
+
+    def test_partial_export_keeps_confirmed_issue_in_one_sheet(self):
+        self.review["review_status"] = "部分验收"
+        self.review["coverage"].pop()
+        self.save()
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            export_final_report(self.path)
+        self.review["unverified"] = [f"{self.scope}：邻近文字被遮挡"]
+        self.save()
+        sheet = load_workbook(export_final_report(self.path))
+        self.assertEqual(sheet.sheetnames, ["验收问题"])
+        self.assertEqual(sheet.active["C2"].value, "P-01 字号有差异")
+        sheet.close()
+
+    def test_missing_second_state_is_checked_separately(self):
+        self.review["asset_review"]["scopes"].append(dict(
+            self.review["asset_review"]["scopes"][0], scope="首页 / 展开态 / iPhone"
+        ))
+        self.save()
+        with self.assertRaisesRegex(ValueError, "未逐项覆盖.*展开态"):
+            export_final_report(self.path)
+
+    def test_empty_result_needs_independent_recheck(self):
+        self.review["issues"] = []
+        self.review["coverage"] = [self.item(row["node_id"]) for row in self.review["coverage"]]
+        self.save()
+        with self.assertRaisesRegex(ValueError, "zero_review"):
+            export_final_report(self.path)
+
+    def test_same_element_can_link_two_differences(self):
+        self.review["issues"].append(self.issue("P-02"))
+        row = self.review["coverage"][1]
+        row.pop("issue_id")
+        row["issue_ids"] = ["P-01", "P-02"]
+        self.save()
+        workbook = load_workbook(export_final_report(self.path))
+        self.assertEqual(workbook.active.max_row, 3)
+        workbook.close()
+
+    def prepare_fix(self):
+        self.save()
+        baseline = export_final_report(self.path)
+        self.path.rename(self.root / "baseline.json")
+        self.review["issues"] = []
+        self.review["coverage"] = [dict(self.item(row["node_id"]), actual=self.ref("after"))
+                                   for row in self.review["coverage"]]
+        self.review["zero_review"] = "修后重新对照设计稿与页面双向复核"
+        self.review["fix"] = {
+            "baseline_report": baseline.name, "baseline_review": "baseline.json",
+            "checks": [{"issue_id": "P-01", "scope": self.scope, "node_id": node, "result": "通过",
+                        "note": "新构建字形已与设计一致", "design": self.ref("design"), "after": self.ref("after")}
+                       for node in ("text-1", "text-2")],
+            "regressions": [{"scope": self.scope, "region": "共用组件与相邻区域", "result": "无新增或加重",
+                             "note": "背景和相邻元素与原稿一致", "design": self.ref("design"),
+                             "before": self.ref("before"), "after": self.ref("after")}],
+        }
+        return self.review["fix"]
+
+    def test_check_fix_reads_original_table_and_verifies_both_instances(self):
+        fix = self.prepare_fix()
+        self.save()
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 0)
+        fix["checks"].pop()
+        with self.assertRaisesRegex(ValueError, "text-2"):
+            validate_fix(self.review, self.root)
+        self.save()
+        with self.assertRaisesRegex(ValueError, "text-2"):
+            export_final_report(self.path, self.root / "r2.xlsx")
+
+    def test_original_id_missing_from_baseline_mapping_blocks_fix(self):
+        self.prepare_fix()
+        baseline = self.root / "baseline.json"
+        data = json.loads(baseline.read_text())
+        data["issues"] = []
+        baseline.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "问题 ID 不一致"):
+            validate_fix(self.review, self.root)
+
+    def test_code_written_without_repair_or_with_stale_capture_cannot_close(self):
+        fix = self.prepare_fix()
+        fix["checks"][0]["after"] = self.ref("before")
+        with self.assertRaisesRegex(ValueError, "修后实际运行"):
+            validate_fix(self.review, self.root)
+        fix["checks"][0]["after"] = self.ref("after")
+        fix["checks"][0]["result"] = "仍有差异"
+        self.review["issues"] = [dict(self.issue("P-01"), status="已修复")]
+        with self.assertRaisesRegex(ValueError, "不能标为"):
+            validate_fix(self.review, self.root, complete=False)
+
+    def test_regression_blocks_completion_and_can_export_as_partial(self):
+        fix = self.prepare_fix()
+        regression = fix["regressions"][0]
+        fix["regressions"] = []
+        with self.assertRaisesRegex(ValueError, "回归范围"):
+            validate_fix(self.review, self.root)
+        fix["regressions"] = [dict(regression, result="新增或加重", issue_id="P-02")]
+        self.review["issues"] = [self.issue("P-02")]
+        self.review["review_status"] = "部分验收"
+        self.review["coverage"][-1] = dict(self.item("neighbor", "P-02"), actual=self.ref("after"))
+        with self.assertRaisesRegex(ValueError, "回归范围"):
+            validate_fix(self.review, self.root)
+        self.save()
+        workbook = load_workbook(export_final_report(self.path, self.root / "r2.xlsx"))
+        self.assertEqual(workbook.active["E2"].value, "待修复")
+        workbook.close()

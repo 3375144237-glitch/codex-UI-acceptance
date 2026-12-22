@@ -127,6 +127,14 @@ class AssetReviewTests(unittest.TestCase):
             "id": "A-01", "device": "IOS", "description": "将标记内文字拆出",
             "priority": "P1", "evidence": "original.png",
         })
+        self.review["coverage"] = [{
+            "scope": self.scope["scope"], "node_id": node,
+            "result": "差异" if node == "slice" else "通过",
+            "issue_id": "A-01" if node == "slice" else None,
+            "note": "核对设计与实际截图的同一范围",
+            "design": {"image": "original.png", "bbox": [0, 0, 30, 30]},
+            "actual": {"image": "used.png", "bbox": [0, 0, 30, 30]},
+        } for node in ("slice", "frame", "header", "badge", "text", "apparent")]
         self.save()
         self.assertEqual(load_workbook(export_final_report(self.path)).active["C2"].value,
                          "A-01 将标记内文字拆出")

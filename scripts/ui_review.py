@@ -23,13 +23,14 @@ from openpyxl.worksheet.datavalidation import DataValidation
 
 if __package__:
     from .asset_review import find_asset_markers, validate_asset_review
+    from .review_checks import FINAL_HEADERS, validate_coverage, validate_fix
 else:
     from asset_review import find_asset_markers, validate_asset_review
+    from review_checks import FINAL_HEADERS, validate_coverage, validate_fix
 
 
 VISIBLE_HEADERS = ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"]
 FINAL_FILENAME = "验收问题.xlsx"
-FINAL_HEADERS = ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"]
 PRIORITIES = ["待评估", "P0", "P1", "P2", "P3"]
 STATUSES = ["待确认", "待修复", "修复中", "已修复", "不修复"]
 PENDING_ELEMENT_REVIEW = "待逐项验收"
@@ -891,6 +892,9 @@ def export_final_report(review_path: Path, destination: Path | None = None) -> P
     if review_status == "部分验收" and not review["issues"]:
         raise ValueError("部分验收且问题列表为空，需完成复核后再导出。")
     validate_asset_review(review, review_path.parent)
+    validate_coverage(review, review_path.parent)
+    if review.get("fix") is not None or any(row.get("status") == "已修复" for row in review["issues"]):
+        validate_fix(review, review_path.parent, complete=False)
     destination = destination or review_path.with_name(FINAL_FILENAME)
     if destination.suffix.lower() != ".xlsx":
         raise ValueError("输出文件扩展名须为 .xlsx。")
@@ -910,6 +914,8 @@ def export_final_report(review_path: Path, destination: Path | None = None) -> P
             if not isinstance(issue.get(field), str) or not issue[field].strip():
                 raise ValueError(f"第 {row - 1} 项缺少 {field}。")
         issue_id = issue["id"].strip()
+        if len(issue_id.split()) != 1:
+            raise ValueError(f"问题 ID {issue_id} 不能包含空白字符。")
         if issue_id in issue_ids:
             raise ValueError(f"问题 ID {issue_id} 重复。同一问题应先合并为一行。")
         issue_ids.add(issue_id)
@@ -995,6 +1001,8 @@ def build_parser() -> argparse.ArgumentParser:
     list_assets.add_argument("--frame-id", required=True, help="目标设计画板节点 ID")
     check_assets = commands.add_parser("check-assets", help="交付实现前核对 Figma 导出与 Slice 素材")
     check_assets.add_argument("--review", required=True, type=Path, help="包含 asset_review 的 JSON")
+    check_fix = commands.add_parser("check-fix", help="按原验收表逐项复验修复及回归范围")
+    check_fix.add_argument("--review", required=True, type=Path, help="包含 fix 的修后 review.json")
     export = commands.add_parser("export", help="从已核实的问题导出单工作表的正式验收文档")
     export.add_argument("--review", required=True, type=Path, help="含已核实 issues 列表的 JSON")
     export.add_argument("--out", type=Path, help=f"输出路径，默认写入 JSON 同目录下的 {FINAL_FILENAME}")
@@ -1047,6 +1055,12 @@ def main(argv: list[str] | None = None) -> int:
             review = json.loads(args.review.read_text(encoding="utf-8"))
             scopes, markers = validate_asset_review(review, args.review.parent, implementation=True)
             print(f"已核对 {scopes} 个范围和 {markers} 个导出或 Slice 标记。")
+        elif args.command == "check-fix":
+            review = json.loads(args.review.read_text(encoding="utf-8"))
+            if not isinstance(review, dict):
+                raise ValueError("修后 review.json 须为对象。")
+            issues, instances, regions = validate_fix(review, args.review.parent)
+            print(f"已核对 {issues} 个原问题、{instances} 个实例和 {regions} 个回归区域的复验记录。")
         else:
             destination = export_final_report(args.review, args.out)
             print(f"正式验收文档已生成：{destination}")
