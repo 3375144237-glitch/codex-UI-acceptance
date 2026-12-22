@@ -75,6 +75,22 @@ class AssetReviewTests(unittest.TestCase):
         self.save()
         self.assertEqual(main(["check-assets", "--review", str(self.path)]), 0)
 
+    def test_export_uses_settings_on_instances_and_slice_is_counted_once(self):
+        page = scene()
+        children = page["children"][0]["children"]
+        children.extend([
+            {
+                "id": "instance", "type": "INSTANCE", "name": "图层 42",
+                "exportSettings": [{"format": "PNG", "constraint": {"type": "SCALE", "value": 1}}],
+            },
+            {"id": "only-name", "type": "GROUP", "name": "切图", "exportSettings": []},
+        ])
+        page["children"][1]["exportSettings"] = [{"format": "SVG"}]
+        marked = find_asset_markers(page, "frame")
+        self.assertEqual(set(marked), {"header", "badge", "slice", "instance"})
+        self.assertEqual(marked["instance"][0], ["PNG"])
+        self.assertEqual(marked["slice"][0], ["SVG"])
+
     def test_omission_or_blank_marks_cannot_export(self):
         self.scope["checks"].pop()
         self.save()
