@@ -45,14 +45,14 @@ REST 获取版本固定的完整页面树、Export/Slice 清单、参考渲染�
 
 - **出表**。在 `asset_review.scopes` 保留本轮约定的全部页面、状态和设备。每个 `coverage` 对象填写 `scope`、`node_id`、`result` 和 `note`。结果为「通过」或「差异」时填写 `design`、`actual` 两个原图引用，备注内部记录具体核对结果。差异另填 `issue_id`，同一节点有多个差异时改用 `issue_ids` 数组，均指向正式 `issues`。研发多出的元素用 `actual:` 加稳定标识，缺失元素在实际截图引用应出现的区域。不可替代实际对照，也不能默认为通过。
 - **部分及零问题**。未验收或不适用写明依据。有漏项时只能选择「部分验收」，按「范围：原因」写入 `unverified`，已有确认问题可照常出表。完全复核且确认为零时，用 `zero_review` 记录独立复核的范围、方向和结果。
-- **修复清单**。保留原表与修前 `review.json`。先用 `fix-plan` 从原表状态和修前覆盖记录生成逐问题、逐实例清单，不另建清单文件。修后 `review.json` 的 `fix` 用 `baseline_report`、`baseline_review` 引用这两份记录。
+- **修复清单**。保留原表与修前 `review.json`。先用 `fix-plan` 从原表状态和修前覆盖记录生成逐问题、逐实例内部复验记录，不把额外文件作为交付物。修后 `review.json` 的 `fix` 用 `baseline_report`、`baseline_review` 引用锁定的基线记录。
 - **逐项关闭**。`fix.checks` 每项填 `issue_id`、`scope`、`node_id`、`result` 和 `note`。结果为「通过」或「仍有差异」时填 `design`、`after` 原图引用，取同状态、同尺度的新运行截图。拿不到修后证据时写「未复验」。仍有差异或未复验的问题不能标「已修复」。
 - **回归**。`fix.regressions` 覆盖每个修复范围及受影响的相邻元素、共用组件和其他使用场景。每项填 `scope`、`region`、`result` 和 `note`。结果为「无新增或加重」或「新增或加重」时填 `design`、`before`、`after` 原图引用。有新增或加重时填 `issue_id` 关联仍待修的问题，无法检查写「未复验」。
 
 修复前列出待办，不生成额外文件：
 
 ```bash
-.venv/bin/python scripts/ui_review.py fix-plan --report outputs/design-review/YYYY-MM-DD/验收问题.xlsx --baseline-review outputs/design-review/YYYY-MM-DD/修前/review.json
+.venv/bin/python scripts/ui_review.py fix-plan --report outputs/design-review/YYYY-MM-DD/验收问题.xlsx --baseline-review outputs/design-review/YYYY-MM-DD/修前/review.json --out outputs/design-review/YYYY-MM-DD/修复轮次-01/review.json
 ```
 
 完成修复并保存修后 `review.json` 后运行 `check-fix`：

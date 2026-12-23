@@ -8,8 +8,8 @@ from openpyxl import Workbook, load_workbook
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from ui_review import FINAL_HEADERS, export_final_report, main
-from review_checks import build_fix_plan, validate_fix
+from ui_review import FINAL_HEADERS, export_final_report, main, prepare_fix_review
+from review_checks import build_fix_plan, validate_candidate_review, validate_fix
 
 
 class ReviewChecksTests(unittest.TestCase):
@@ -96,6 +96,19 @@ class ReviewChecksTests(unittest.TestCase):
         self.save()
         with self.assertRaisesRegex(ValueError, "zero_review"):
             export_final_report(self.path)
+
+    def test_candidate_dispositions_need_a_real_issue_or_an_exclusion_reason(self):
+        review = {"findings": [{"id": "pixel"}], "issues": [self.issue("P-01")]}
+        for decision in (
+            {"candidate_id": "pixel", "result": "确认无差异", "note": ""},
+            {"candidate_id": "pixel", "result": "登记问题", "note": "有差异", "issue_id": "missing"},
+            {"candidate_id": "pixel", "result": "待确认", "note": "待处理"},
+        ):
+            with self.subTest(decision=decision), self.assertRaises(ValueError):
+                validate_candidate_review(dict(review, candidate_review=[decision]))
+        self.assertEqual(validate_candidate_review(dict(review, candidate_review=[{
+            "candidate_id": "pixel", "result": "登记问题", "note": "已确认字形不同", "issue_id": "P-01",
+        }])), 1)
 
     def test_same_element_can_link_two_differences(self):
         self.review["issues"].append(self.issue("P-02"))
@@ -185,7 +198,7 @@ class ReviewChecksTests(unittest.TestCase):
         self.review["issues"] = [self.issue("P-02")]
         self.review["review_status"] = "部分验收"
         self.save()
-        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 0)
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 2)
         report = load_workbook(self.root / "验收问题.xlsx")
         self.assertEqual(report.active.max_row, 3)
         self.assertEqual(report.active["C3"].value, "P-02 字号有差异")
@@ -193,6 +206,83 @@ class ReviewChecksTests(unittest.TestCase):
         self.assertEqual(report.active["E3"].value, "待修复")
         self.assertEqual(len(report.active._images), 2)
         report.close()
+
+    def test_fix_plan_initializes_all_instances_without_default_passes(self):
+        fix = self.prepare_fix()
+        draft_path = self.root / "round-1" / "review.json"
+        self.assertEqual(main(["fix-plan", "--report", str(self.root / fix["baseline_report"]),
+                               "--baseline-review", str(self.root / fix["baseline_review"]),
+                               "--out", str(draft_path)]), 0)
+        draft = json.loads(draft_path.read_text())
+        self.assertEqual(len(draft["fix"]["checks"]), 2)
+        self.assertTrue(all(row["result"] == "未复验" for row in draft["fix"]["checks"]))
+        self.assertTrue(Path(draft["fix"]["baseline_report"]).is_file())
+        self.assertEqual(main(["check-fix", "--review", str(draft_path)]), 2)
+        report = load_workbook(self.root / "验收问题.xlsx")
+        self.assertEqual(report.active["E2"].value, "待修复")
+        report.close()
+
+    def test_repeated_sync_is_safe_and_keeps_images(self):
+        self.prepare_fix()
+        self.save()
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 0)
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 0)
+        report = load_workbook(self.root / "验收问题.xlsx")
+        self.assertEqual(report.active.max_row, 2)
+        self.assertEqual(len(report.active._images), 1)
+        report.close()
+
+    def test_confirmed_current_difference_cannot_be_closed_by_a_passing_check(self):
+        self.prepare_fix()
+        self.review["coverage"][1] = dict(self.item("text-1", "P-01"), actual=self.ref("after"))
+        with self.assertRaisesRegex(ValueError, "未通过"):
+            validate_fix(self.review, self.root)
+
+    def test_reappearing_fixed_problem_is_reopened_in_the_same_row(self):
+        fix = self.prepare_fix()
+        report_path = self.root / fix["baseline_report"]
+        workbook = load_workbook(report_path)
+        workbook.active.append(["IOS", None, "P-OLD 历史问题", "P1", "已修复", None])
+        workbook.save(report_path)
+        workbook.close()
+        fix["regressions"][0].update(result="新增或加重", issue_id="P-OLD")
+        self.review["issues"] = [self.issue("P-OLD")]
+        self.review["review_status"] = "部分验收"
+        self.save()
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 2)
+        workbook = load_workbook(report_path)
+        self.assertEqual(workbook.active.max_row, 3)
+        self.assertEqual(workbook.active["E3"].value, "待修复")
+        workbook.close()
+
+    def test_next_round_includes_unfixed_instances_and_new_problem(self):
+        fix = self.prepare_fix()
+        fix["regressions"][0].update(result="新增或加重", issue_id="P-02")
+        self.review["issues"] = [self.issue("P-02")]
+        self.review["review_status"] = "部分验收"
+        self.save()
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 2)
+        report_path = self.root / "验收问题.xlsx"
+        next_path = self.root / "round-2" / "review.json"
+        self.assertEqual(prepare_fix_review(report_path, self.path, next_path), 3)
+        draft = json.loads(next_path.read_text())
+        self.assertEqual({row["issue_id"] for row in draft["fix"]["checks"]}, {"P-01", "P-02"})
+        Image.new("RGB", (30, 30), "white").save(self.root / "after-2.png")
+        after = {"image": str(self.root / "after-2.png"), "bbox": [0, 0, 12, 9]}
+        for row in draft["fix"]["checks"]:
+            row.update(result="通过", note="本轮实际运行已与设计一致", after=after)
+        draft["fix"]["regressions"][0].update(
+            result="无新增或加重", note="已对照设计、修前与本轮截图",
+            design={"image": str(self.root / "design.png"), "bbox": [0, 0, 12, 9]},
+            before={"image": str(self.root / "after.png"), "bbox": [0, 0, 12, 9]}, after=after)
+        next_path.write_text(json.dumps(draft))
+        self.assertEqual(main(["check-fix", "--review", str(next_path)]), 0)
+        report = load_workbook(report_path)
+        self.assertEqual([report.active[f"E{row}"].value for row in (2, 3)], ["已修复", "已修复"])
+        report.close()
+        completed_bytes = report_path.read_bytes()
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 2)
+        self.assertEqual(report_path.read_bytes(), completed_bytes)
 
     def test_original_id_missing_from_baseline_mapping_blocks_fix(self):
         self.prepare_fix()
@@ -214,7 +304,7 @@ class ReviewChecksTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不能标为"):
             validate_fix(self.review, self.root, complete=False)
 
-    def test_regression_blocks_completion_and_can_export_as_partial(self):
+    def test_regression_blocks_completion_and_partial_sync_uses_original_table(self):
         fix = self.prepare_fix()
         regression = fix["regressions"][0]
         fix["regressions"] = []
@@ -227,6 +317,10 @@ class ReviewChecksTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "回归范围"):
             validate_fix(self.review, self.root)
         self.save()
-        workbook = load_workbook(export_final_report(self.path, self.root / "r2.xlsx"))
+        with self.assertRaisesRegex(ValueError, "check-fix"):
+            export_final_report(self.path, self.root / "r2.xlsx")
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 2)
+        self.assertFalse((self.root / "r2.xlsx").exists())
+        workbook = load_workbook(self.root / "验收问题.xlsx")
         self.assertEqual(workbook.active["E2"].value, "待修复")
         workbook.close()

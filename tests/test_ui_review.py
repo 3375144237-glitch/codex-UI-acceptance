@@ -39,6 +39,17 @@ class NormalizeTests(unittest.TestCase):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_more_than_eighty_candidates_are_kept(self):
+        design = Image.new("RGB", (220, 200), "white")
+        device = design.copy()
+        draw = ImageDraw.Draw(device)
+        for row in range(9):
+            for column in range(10):
+                x, y = 10 + column * 20, 10 + row * 20
+                draw.rectangle((x, y, x + 8, y + 8), fill="black")
+        _, _, candidates = ui_review.difference_candidates(design, device)
+        self.assertEqual(len(candidates), 90)
+
     def test_matching_images_produce_candidate_box(self):
         design = Image.new("RGB", (720, 360), "white")
         device = design.copy()

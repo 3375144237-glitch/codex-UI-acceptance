@@ -216,9 +216,7 @@ def build_fix_plan(report_path: Path, baseline_path: Path):
     target = {issue: status for issue, status in original.items() if status in OPEN_STATUSES}
     if not target:
         raise ValueError("原验收表没有待修复或修复中的问题。")
-    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-    if not isinstance(baseline, dict):
-        raise ValueError("修前 review.json 须为对象。")
+    baseline = load_fix_baseline(baseline_path)
     baseline_issues = _index(baseline.get("issues"), ("id",), "修前问题记录")
     baseline_ids = baseline_issues.keys()
     if baseline_ids - original.keys() or target.keys() - baseline_ids:
@@ -242,7 +240,16 @@ def build_fix_plan(report_path: Path, baseline_path: Path):
     mapped = {item[0] for item in plan}
     if unmapped := target.keys() - mapped:
         raise ValueError(f"修前记录缺少问题实例：{'、'.join(sorted(unmapped))}。")
-    return sorted(plan)
+    return sorted(set(plan))
+
+
+def load_fix_baseline(path):
+    baseline = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(baseline, dict):
+        baseline = baseline.get("next_baseline", baseline)
+    if not isinstance(baseline, dict):
+        raise ValueError("修前 review.json 须为对象。")
+    return baseline
 
 
 def validate_fix(review, base: Path, *, complete=True):
@@ -255,9 +262,7 @@ def validate_fix(review, base: Path, *, complete=True):
     if not target:
         raise ValueError("原验收表没有待修复或修复中的问题。")
     path = base / _text(fix, "baseline_review", "fix")
-    baseline = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(baseline, dict):
-        raise ValueError("修前 review.json 须为对象。")
+    baseline = load_fix_baseline(path)
     baseline_ids = _index(baseline.get("issues"), ("id",), "修前问题记录").keys()
     if baseline_ids - original.keys() or target - baseline_ids:
         raise ValueError("原验收表和修前 review.json 的问题 ID 不一致。")
@@ -326,13 +331,17 @@ def validate_fix(review, base: Path, *, complete=True):
     blocked_scopes = failed_scopes | unchecked_scopes
     unfinished = (expected - passed) | {key for key in expected if key[1] in blocked_scopes}
     pending = {key[0] for key in unfinished}
+    for row in _rows(review.get("coverage", []), "修后覆盖记录"):
+        if row.get("result") == "差异":
+            pending.update(_linked_issue_ids(row, "修后差异") & target)
     for issue_id, row in issues.items():
         if row.get("status") == "已修复" and original.get(issue_id) != "已修复" and (
             issue_id not in target or issue_id in pending
         ):
             raise ValueError(f"{issue_id} 缺少通过的修复或回归证据，不能标为「已修复」。")
-    if (complete or review.get("review_status") != "部分验收") and (unfinished or blocked_scopes):
+    if (complete or review.get("review_status") != "部分验收") and (pending or blocked_scopes):
         details = [f"{issue} / {scope} / {node}" for issue, scope, node in sorted(unfinished)]
         details += sorted(blocked_scopes)
+        details += sorted(pending - {key[0] for key in unfinished})
         raise ValueError(f"仍有问题实例或回归范围未通过：{'、'.join(details)}。")
     return len(target), len(expected), len(regressions), target - pending
