@@ -220,7 +220,8 @@ def build_fix_plan(report_path: Path, baseline_path: Path):
     if not isinstance(baseline, dict):
         raise ValueError("修前 review.json 须为对象。")
     baseline_issues = _index(baseline.get("issues"), ("id",), "修前问题记录")
-    if original.keys() != baseline_issues.keys():
+    baseline_ids = baseline_issues.keys()
+    if baseline_ids - original.keys() or target.keys() - baseline_ids:
         raise ValueError("原验收表和修前 review.json 的问题 ID 不一致。")
     asset_review = baseline.get("asset_review")
     scopes = _index(
@@ -257,7 +258,8 @@ def validate_fix(review, base: Path, *, complete=True):
     baseline = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(baseline, dict):
         raise ValueError("修前 review.json 须为对象。")
-    if original.keys() != _index(baseline.get("issues"), ("id",), "修前问题记录").keys():
+    baseline_ids = _index(baseline.get("issues"), ("id",), "修前问题记录").keys()
+    if baseline_ids - original.keys() or target - baseline_ids:
         raise ValueError("原验收表和修前 review.json 的问题 ID 不一致。")
     assets = baseline.get("asset_review")
     before_scopes = _index(assets.get("scopes") if isinstance(assets, dict) else None, ("scope",), "修前范围")

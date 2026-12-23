@@ -163,6 +163,22 @@ class ReviewChecksTests(unittest.TestCase):
             ("P-01", "待修复", self.scope, "text-2"),
         ])
 
+    def test_later_round_keeps_closed_history_outside_current_baseline(self):
+        fix = self.prepare_fix()
+        report_path = self.root / fix["baseline_report"]
+        workbook = load_workbook(report_path)
+        workbook.active.append(["IOS", None, "P-OLD 历史问题", "P1", "已修复", None])
+        workbook.save(report_path)
+        workbook.close()
+        plan = build_fix_plan(report_path, self.root / fix["baseline_review"])
+        self.assertEqual(len(plan), 2)
+        self.save()
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 0)
+        workbook = load_workbook(report_path)
+        self.assertEqual(workbook.active["C3"].value, "P-OLD 历史问题")
+        self.assertEqual(workbook.active["E3"].value, "已修复")
+        workbook.close()
+
     def test_partial_sync_keeps_open_issue_and_appends_new_regression(self):
         fix = self.prepare_fix()
         fix["regressions"][0].update(result="新增或加重", issue_id="P-02")
