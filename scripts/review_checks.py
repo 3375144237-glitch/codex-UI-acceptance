@@ -155,6 +155,35 @@ def validate_coverage(review, base):
     return len(coverage)
 
 
+def validate_candidate_review(review):
+    """Require an explicit disposition for each automatically detected pixel candidate."""
+    findings = _index(review.get("findings", []), ("id",), "像素差异候选")
+    decisions = _index(review.get("candidate_review", []), ("candidate_id",), "候选核验记录")
+    issues = _index(review.get("issues", []), ("id",), "正式问题")
+    missing = findings.keys() - decisions.keys()
+    if missing:
+        raise ValueError(f"像素差异候选尚未逐项核验：{'、'.join(sorted(missing)[:5])}。")
+    extra = decisions.keys() - findings.keys()
+    if extra:
+        raise ValueError(f"候选核验记录引用了不存在的候选：{'、'.join(sorted(extra)[:5])}。")
+    for candidate_id, row in decisions.items():
+        context = f"像素差异候选 {candidate_id}"
+        result = row.get("result")
+        note = _text(row, "note", context)
+        ids = _linked_issue_ids(row, context)
+        if result == "登记问题":
+            if not ids or ids - issues.keys():
+                raise ValueError(f"{context} 须关联有效正式问题 ID。")
+        elif result == "确认无差异":
+            if ids:
+                raise ValueError(f"{context} 确认无差异时不能关联问题 ID。")
+            if not note:
+                raise ValueError(f"{context} 须填写排除依据。")
+        else:
+            raise ValueError(f"{context} 的结果须为「登记问题」或「确认无差异」。")
+    return len(findings)
+
+
 def _read_original_issues(path):
     try:
         workbook = load_workbook(path, read_only=True, data_only=True)
@@ -179,6 +208,40 @@ def _read_original_issues(path):
         return items
     finally:
         workbook.close()
+
+
+def build_fix_plan(report_path: Path, baseline_path: Path):
+    """List each open issue instance from the canonical workbook and baseline review."""
+    original = _read_original_issues(report_path)
+    target = {issue: status for issue, status in original.items() if status in OPEN_STATUSES}
+    if not target:
+        raise ValueError("原验收表没有待修复或修复中的问题。")
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    if not isinstance(baseline, dict):
+        raise ValueError("修前 review.json 须为对象。")
+    baseline_issues = _index(baseline.get("issues"), ("id",), "修前问题记录")
+    if original.keys() != baseline_issues.keys():
+        raise ValueError("原验收表和修前 review.json 的问题 ID 不一致。")
+    asset_review = baseline.get("asset_review")
+    scopes = _index(
+        asset_review.get("scopes") if isinstance(asset_review, dict) else None,
+        ("scope",), "修前范围",
+    )
+    default_scope = next(iter(scopes)) if len(scopes) == 1 else None
+    plan = []
+    for row in _rows(baseline.get("coverage"), "修前覆盖记录"):
+        if row.get("result") != "差异":
+            continue
+        scope = row.get("scope") or default_scope
+        if not isinstance(scope, str) or scope not in scopes:
+            raise ValueError("修前差异缺少有效范围。")
+        node = _text(row, "node_id", "修前差异")
+        for issue_id in sorted(_linked_issue_ids(row, "修前差异") & target.keys()):
+            plan.append((issue_id, target[issue_id], scope, node))
+    mapped = {item[0] for item in plan}
+    if unmapped := target.keys() - mapped:
+        raise ValueError(f"修前记录缺少问题实例：{'、'.join(sorted(unmapped))}。")
+    return sorted(plan)
 
 
 def validate_fix(review, base: Path, *, complete=True):
@@ -270,4 +333,4 @@ def validate_fix(review, base: Path, *, complete=True):
         details = [f"{issue} / {scope} / {node}" for issue, scope, node in sorted(unfinished)]
         details += sorted(blocked_scopes)
         raise ValueError(f"仍有问题实例或回归范围未通过：{'、'.join(details)}。")
-    return len(target), len(expected), len(regressions)
+    return len(target), len(expected), len(regressions), target - pending

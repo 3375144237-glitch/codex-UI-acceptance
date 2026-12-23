@@ -9,7 +9,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from ui_review import FINAL_HEADERS, export_final_report, main
-from review_checks import validate_fix
+from review_checks import build_fix_plan, validate_fix
 
 
 class ReviewChecksTests(unittest.TestCase):
@@ -128,14 +128,55 @@ class ReviewChecksTests(unittest.TestCase):
 
     def test_check_fix_reads_original_table_and_verifies_both_instances(self):
         fix = self.prepare_fix()
-        self.save()
-        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 0)
         fix["checks"].pop()
         with self.assertRaisesRegex(ValueError, "text-2"):
             validate_fix(self.review, self.root)
+        fix["checks"].append({"issue_id": "P-01", "scope": self.scope, "node_id": "text-2",
+                              "result": "通过", "note": "新构建字形已与设计一致",
+                              "design": self.ref("design"), "after": self.ref("after")})
+        report = load_workbook(self.root / "验收问题.xlsx")
+        report.active["F2"] = "保留的人工备注"
+        report.save(self.root / "验收问题.xlsx")
+        report.close()
         self.save()
-        with self.assertRaisesRegex(ValueError, "text-2"):
-            export_final_report(self.path, self.root / "r2.xlsx")
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 0)
+        report = load_workbook(self.root / "验收问题.xlsx")
+        self.assertEqual(report.active["E2"].value, "已修复")
+        self.assertEqual(report.active["F2"].value, "保留的人工备注")
+        self.assertEqual(len(report.active._images), 1)
+        report.close()
+
+    def test_incomplete_fix_is_blocked_without_changing_original_workbook(self):
+        fix = self.prepare_fix()
+        fix["checks"].pop()
+        self.save()
+        report = self.root / "验收问题.xlsx"
+        original_bytes = report.read_bytes()
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 2)
+        self.assertEqual(report.read_bytes(), original_bytes)
+
+    def test_fix_plan_lists_every_open_issue_instance(self):
+        fix = self.prepare_fix()
+        plan = build_fix_plan(self.root / fix["baseline_report"], self.root / fix["baseline_review"])
+        self.assertEqual(plan, [
+            ("P-01", "待修复", self.scope, "text-1"),
+            ("P-01", "待修复", self.scope, "text-2"),
+        ])
+
+    def test_partial_sync_keeps_open_issue_and_appends_new_regression(self):
+        fix = self.prepare_fix()
+        fix["regressions"][0].update(result="新增或加重", issue_id="P-02")
+        self.review["issues"] = [self.issue("P-02")]
+        self.review["review_status"] = "部分验收"
+        self.save()
+        self.assertEqual(main(["check-fix", "--review", str(self.path)]), 0)
+        report = load_workbook(self.root / "验收问题.xlsx")
+        self.assertEqual(report.active.max_row, 3)
+        self.assertEqual(report.active["C3"].value, "P-02 字号有差异")
+        self.assertEqual(report.active["E2"].value, "待修复")
+        self.assertEqual(report.active["E3"].value, "待修复")
+        self.assertEqual(len(report.active._images), 2)
+        report.close()
 
     def test_original_id_missing_from_baseline_mapping_blocks_fix(self):
         self.prepare_fix()

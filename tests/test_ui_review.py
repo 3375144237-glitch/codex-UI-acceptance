@@ -370,6 +370,8 @@ class FinalExportTests(unittest.TestCase):
                     dict(self.coverage(root, "P01-02")[0], node_id="actual:extra")
                 ],
                 "findings": [{"id": "candidate"}],
+                "candidate_review": [{"candidate_id": "candidate", "result": "登记问题",
+                                      "issue_id": "P01-01", "note": "已对照同状态原图并记录差异"}],
                 "issues": [
                     {"id": "P01-01", "device": "IOS", "description": "按钮偏下", "priority": "P1",
                      "category": "间距", "evidence": "evidence.png", "spacing_evidence": "spacing.png"},
@@ -416,6 +418,23 @@ class FinalExportTests(unittest.TestCase):
             self.assertEqual(workbook.active.max_row, 1)
             with self.assertRaisesRegex(ValueError, "请运行 export"):
                 ui_review.generate_batch_report(review.parent, review.with_name("验收问题.xlsx"))
+
+    def test_export_requires_each_pixel_candidate_to_be_resolved(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            review = root / "review.json"
+            review.write_text(json.dumps({
+                "review_status": "已验收", "issues": [],
+                "asset_review": self.empty_asset_review(root),
+                "coverage": self.coverage(root),
+                "zero_review": "重新双向检查画板，确认没有可见差异",
+                "findings": [{"id": "pixel-1"}, {"id": "pixel-2"}],
+                "candidate_review": [{"candidate_id": "pixel-1", "result": "确认无差异",
+                                      "note": "逐项对照原图，位于已核实的动态阴影边缘"}],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "pixel-2"):
+                ui_review.export_final_report(review)
+            self.assertFalse(review.with_name("验收问题.xlsx").exists())
 
 
 class WorkflowTests(unittest.TestCase):

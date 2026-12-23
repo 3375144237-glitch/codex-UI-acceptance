@@ -23,10 +23,16 @@ from openpyxl.worksheet.datavalidation import DataValidation
 
 if __package__:
     from .asset_review import find_asset_markers, validate_asset_review
-    from .review_checks import FINAL_HEADERS, validate_coverage, validate_fix
+    from .review_checks import (
+        FINAL_HEADERS, OPEN_STATUSES, build_fix_plan, validate_candidate_review, validate_coverage,
+        validate_fix,
+    )
 else:
     from asset_review import find_asset_markers, validate_asset_review
-    from review_checks import FINAL_HEADERS, validate_coverage, validate_fix
+    from review_checks import (
+        FINAL_HEADERS, OPEN_STATUSES, build_fix_plan, validate_candidate_review, validate_coverage,
+        validate_fix,
+    )
 
 
 VISIBLE_HEADERS = ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"]
@@ -889,6 +895,7 @@ def export_final_report(review_path: Path, destination: Path | None = None) -> P
         raise ValueError("部分验收且问题列表为空，需完成复核后再导出。")
     validate_asset_review(review, review_path.parent)
     validate_coverage(review, review_path.parent)
+    validate_candidate_review(review)
     if review.get("fix") is not None or any(row.get("status") == "已修复" for row in review["issues"]):
         validate_fix(review, review_path.parent, complete=False)
     destination = destination or review_path.with_name(FINAL_FILENAME)
@@ -955,6 +962,116 @@ def export_final_report(review_path: Path, destination: Path | None = None) -> P
     return destination
 
 
+def sync_fix_report(review_path: Path) -> tuple[Path, int, int, int]:
+    """Apply verified repair statuses and new issues to the original acceptance workbook."""
+    review = json.loads(review_path.read_text(encoding="utf-8"))
+    if not isinstance(review, dict):
+        raise ValueError("修后 review.json 须为对象。")
+    validate_candidate_review(review)
+    fix = review.get("fix")
+    if not isinstance(fix, dict) or not isinstance(fix.get("baseline_report"), str):
+        raise ValueError("修复复验记录须引用原验收问题.xlsx。")
+    report_path = (review_path.parent / fix["baseline_report"]).resolve()
+    partial = review.get("review_status") == "部分验收"
+    target_count, _, _, completed = validate_fix(
+        review, review_path.parent, complete=not partial
+    )
+
+    workbook = load_workbook(report_path)
+    try:
+        if workbook.sheetnames != ["验收问题"]:
+            raise ValueError("原验收表必须只有「验收问题」工作表。")
+        sheet = workbook.active
+        if [sheet.cell(1, column).value for column in range(1, 7)] != FINAL_HEADERS:
+            raise ValueError("原验收表表头与正式六列不一致。")
+        rows = {}
+        for row_number in range(2, sheet.max_row + 1):
+            description = sheet.cell(row_number, 3).value
+            status = sheet.cell(row_number, 5).value
+            parts = description.split(maxsplit=1) if isinstance(description, str) else []
+            if len(parts) != 2 or status not in OPEN_STATUSES | {"已修复", "不修复"}:
+                raise ValueError(f"原验收表第 {row_number} 行的问题 ID 或状态无效。")
+            if parts[0] in rows:
+                raise ValueError(f"原验收表问题 ID {parts[0]} 重复。")
+            rows[parts[0]] = row_number
+
+        issues = review.get("issues")
+        if not isinstance(issues, list) or any(not isinstance(issue, dict) for issue in issues):
+            raise ValueError("修后 review.json 的 issues 须为对象列表。")
+        linked_new = set()
+        for row in review.get("coverage", []):
+            if isinstance(row, dict) and row.get("result") == "差异":
+                ids = row.get("issue_ids")
+                if isinstance(ids, list):
+                    linked_new.update(issue_id for issue_id in ids if isinstance(issue_id, str))
+                if isinstance(row.get("issue_id"), str):
+                    linked_new.add(row["issue_id"])
+        for row in fix.get("regressions", []):
+            if isinstance(row, dict) and row.get("result") == "新增或加重":
+                if isinstance(row.get("issue_id"), str):
+                    linked_new.add(row["issue_id"])
+
+        new_issues = []
+        for issue in issues:
+            issue_id = issue.get("id")
+            if not isinstance(issue_id, str) or not issue_id.strip():
+                raise ValueError("修后问题缺少有效 ID。")
+            issue_id = issue_id.strip()
+            if len(issue_id.split()) != 1:
+                raise ValueError(f"新增问题 ID {issue_id} 不能包含空白字符。")
+            if issue_id in rows:
+                continue
+            if issue_id not in linked_new:
+                raise ValueError(f"新增问题 {issue_id} 未关联差异覆盖项或回归记录。")
+            for field in ("device", "description", "priority", "evidence"):
+                if not isinstance(issue.get(field), str) or not issue[field].strip():
+                    raise ValueError(f"新增问题 {issue_id} 缺少 {field}。")
+            status = issue.get("status") or "待修复"
+            if issue["priority"] not in PRIORITIES[1:] or status not in OPEN_STATUSES:
+                raise ValueError(f"新增问题 {issue_id} 的优先级或状态无效。")
+            note_image = issue.get("spacing_evidence")
+            if note_image and (issue.get("category") != "间距" or not isinstance(note_image, str)):
+                raise ValueError(f"新增问题 {issue_id} 只有间距问题可以附备注截图路径。")
+            new_issues.append(issue)
+
+        for issue_id in completed:
+            if issue_id in rows and sheet.cell(rows[issue_id], 5).value in OPEN_STATUSES:
+                sheet.cell(rows[issue_id], 5, "已修复")
+
+        for issue in new_issues:
+            row_number = sheet.max_row + 1
+            sheet.append([
+                issue["device"], None, f"{issue['id']} {issue['description']}",
+                issue["priority"], issue.get("status") or "待修复", None,
+            ])
+            image_height = _embed_export_image(
+                sheet, f"B{row_number}", review_path.parent, issue["evidence"], 360
+            )
+            note_image = issue.get("spacing_evidence")
+            if note_image:
+                image_height = max(
+                    image_height,
+                    _embed_export_image(sheet, f"F{row_number}", review_path.parent, note_image, 260),
+                )
+            sheet.row_dimensions[row_number].height = max(64, (image_height + 8) * 0.75)
+            for cell in sheet[row_number][:6]:
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+            rows[issue["id"]] = row_number
+
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{report_path.stem}.", suffix=".xlsx", dir=report_path.parent, delete=False
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+        try:
+            workbook.save(temporary_path)
+            temporary_path.replace(report_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    finally:
+        workbook.close()
+    return report_path, len(completed), target_count - len(completed), len(new_issues)
+
+
 def load_review(session: Path) -> dict[str, Any]:
     path = session / "review.json"
     if not path.exists():
@@ -997,8 +1114,11 @@ def build_parser() -> argparse.ArgumentParser:
     list_assets.add_argument("--frame-id", required=True, help="目标设计画板节点 ID")
     check_assets = commands.add_parser("check-assets", help="交付实现前核对 Figma 导出与 Slice 素材")
     check_assets.add_argument("--review", required=True, type=Path, help="包含 asset_review 的 JSON")
-    check_fix = commands.add_parser("check-fix", help="按原验收表逐项复验修复及回归范围")
+    check_fix = commands.add_parser("check-fix", help="复验修复并更新原验收表状态")
     check_fix.add_argument("--review", required=True, type=Path, help="包含 fix 的修后 review.json")
+    fix_plan = commands.add_parser("fix-plan", help="列出原验收表中每个待修问题实例")
+    fix_plan.add_argument("--report", required=True, type=Path, help="原始正式验收问题.xlsx")
+    fix_plan.add_argument("--baseline-review", required=True, type=Path, help="修前 review.json")
     export = commands.add_parser("export", help="从已核实的问题导出单工作表的正式验收文档")
     export.add_argument("--review", required=True, type=Path, help="含已核实 issues 列表的 JSON")
     export.add_argument("--out", type=Path, help=f"输出路径，默认写入 JSON 同目录下的 {FINAL_FILENAME}")
@@ -1052,11 +1172,14 @@ def main(argv: list[str] | None = None) -> int:
             scopes, markers = validate_asset_review(review, args.review.parent, implementation=True)
             print(f"已核对 {scopes} 个范围和 {markers} 个导出或 Slice 标记。")
         elif args.command == "check-fix":
-            review = json.loads(args.review.read_text(encoding="utf-8"))
-            if not isinstance(review, dict):
-                raise ValueError("修后 review.json 须为对象。")
-            issues, instances, regions = validate_fix(review, args.review.parent)
-            print(f"已核对 {issues} 个原问题、{instances} 个实例和 {regions} 个回归区域的复验记录。")
+            report, fixed, pending, added = sync_fix_report(args.review)
+            print(f"已更新同一份验收问题表：修复通过 {fixed} 项，仍待处理 {pending} 项，新增 {added} 项。")
+            print(f"验收文档：{report}")
+        elif args.command == "fix-plan":
+            plan = build_fix_plan(args.report, args.baseline_review)
+            for issue_id, status, scope, node in plan:
+                print(f"{issue_id}（{status}） | {scope} | {node}")
+            print(f"共 {len(plan)} 个待复验问题实例。")
         else:
             destination = export_final_report(args.review, args.out)
             print(f"正式验收文档已生成：{destination}")

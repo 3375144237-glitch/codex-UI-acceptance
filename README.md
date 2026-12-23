@@ -30,6 +30,8 @@ REST 获取版本固定的完整页面树、Export/Slice 清单、参考渲染�
 
 首轮逐项核验及零问题时的二次复核均完成后，将已确认且已合并的问题保存到 `review.json` 的 `issues` 列表。每项填写 `id`、`device`、`description`、`priority` 和局部对位证据图片路径 `evidence`。`status` 省略时为「待修复」。间距问题使用 `"category": "间距"`，有 Dev Mode 备注截图时填 `spacing_evidence`。图片相对路径以 JSON 所在目录为基准。只有覆盖项全部闭合、候选逐项处理且复核仍无差异时，才填写 `"issues": []`。
 
+`findings` 中的每个自动差异候选都要在 `candidate_review` 填 `candidate_id`、`result` 和 `note`。`result` 为「登记问题」时关联 `issue_id` 或 `issue_ids`，为「确认无差异」时写明排除依据。`export` 会拦截缺失或重复的候选核验记录。
+
 ```bash
 .venv/bin/python scripts/ui_review.py export --review outputs/design-review/YYYY-MM-DD/批次名称/review.json
 ```
@@ -43,15 +45,23 @@ REST 获取版本固定的完整页面树、Export/Slice 清单、参考渲染�
 
 - **出表**。在 `asset_review.scopes` 保留本轮约定的全部页面、状态和设备。每个 `coverage` 对象填写 `scope`、`node_id`、`result` 和 `note`。结果为「通过」或「差异」时填写 `design`、`actual` 两个原图引用，备注内部记录具体核对结果。差异另填 `issue_id`，同一节点有多个差异时改用 `issue_ids` 数组，均指向正式 `issues`。研发多出的元素用 `actual:` 加稳定标识，缺失元素在实际截图引用应出现的区域。不可替代实际对照，也不能默认为通过。
 - **部分及零问题**。未验收或不适用写明依据。有漏项时只能选择「部分验收」，按「范围：原因」写入 `unverified`，已有确认问题可照常出表。完全复核且确认为零时，用 `zero_review` 记录独立复核的范围、方向和结果。
-- **修复复验**。保留原表与修前 `review.json`。在修后 `review.json` 的 `fix` 中以 `baseline_report`、`baseline_review` 引用这两份原始记录。原表的「待修复」「修复中」是本轮清单，修前 `coverage` 中对应问题 ID 的差异项是待复验实例。旧表仍可用，修前确认的实例若缺失须先补齐内部映射，保留原表原样。
+- **修复清单**。保留原表与修前 `review.json`。先用 `fix-plan` 从原表状态和修前覆盖记录生成逐问题、逐实例清单，不另建清单文件。修后 `review.json` 的 `fix` 用 `baseline_report`、`baseline_review` 引用这两份记录。
 - **逐项关闭**。`fix.checks` 每项填 `issue_id`、`scope`、`node_id`、`result` 和 `note`。结果为「通过」或「仍有差异」时填 `design`、`after` 原图引用，取同状态、同尺度的新运行截图。拿不到修后证据时写「未复验」。仍有差异或未复验的问题不能标「已修复」。
 - **回归**。`fix.regressions` 覆盖每个修复范围及受影响的相邻元素、共用组件和其他使用场景。每项填 `scope`、`region`、`result` 和 `note`。结果为「无新增或加重」或「新增或加重」时填 `design`、`before`、`after` 原图引用。有新增或加重时填 `issue_id` 关联仍待修的问题，无法检查写「未复验」。
+
+修复前列出待办，不生成额外文件：
+
+```bash
+.venv/bin/python scripts/ui_review.py fix-plan --report outputs/design-review/YYYY-MM-DD/验收问题.xlsx --baseline-review outputs/design-review/YYYY-MM-DD/修前/review.json
+```
+
+完成修复并保存修后 `review.json` 后运行 `check-fix`：
 
 ```bash
 .venv/bin/python scripts/ui_review.py check-fix --review outputs/design-review/YYYY-MM-DD/修后/review.json
 ```
 
-脚本读取原表并核对实例、证据和回归记录。任何遗漏或退步会拦截修复完成。截图的实际视觉差异仍由执行者逐项对照确认。
+`check-fix` 核对实例、修后截图和回归记录，然后直接更新 `baseline_report` 指向的同一份验收问题表。复验通过的问题标为「已修复」，未修好或未复验的问题保持原状态，新差异追加为新行。部分复验须把 `review_status` 设为「部分验收」，不能据此宣称全部修复完成。截图的实际视觉差异仍由执行者逐项对照确认。
 
 ## 本地核查命令
 
