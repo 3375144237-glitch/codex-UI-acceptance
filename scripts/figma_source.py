@@ -66,8 +66,9 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class FigmaREST:
-    def __init__(self, keychain_service=None):
+    def __init__(self, keychain_service=None, keychain_account=None):
         self.keychain_service = keychain_service
+        self.keychain_account = keychain_account
         self.opener = build_opener(NoRedirect())
         self.token = None
 
@@ -78,8 +79,12 @@ class FigmaREST:
             if sys.platform != "darwin":
                 raise ValueError("钥匙串仅适用于 macOS。其他环境请使用 FIGMA_TOKEN。")
             try:
+                command = ["security", "find-generic-password"]
+                if self.keychain_account:
+                    command.extend(["-a", self.keychain_account])
+                command.extend(["-s", self.keychain_service, "-w"])
                 result = subprocess.run(
-                    ["security", "find-generic-password", "-s", self.keychain_service, "-w"],
+                    command,
                     capture_output=True, text=True, timeout=15, check=False,
                 )
             except subprocess.TimeoutExpired:
@@ -210,10 +215,11 @@ def _describe_scope(canvas, frame):
                 continue
             endpoints = [(measure.get(end) or {}).get("nodeId") if isinstance(measure.get(end), dict)
                          else None for end in ("start", "end")]
-            if not all(isinstance(n, str) and n in nodes for n in endpoints):
-                unresolved += 1
-            if any(isinstance(n, str) and n in scope and n != canvas["id"] for n in endpoints):
+            touches_scope = any(isinstance(n, str) and n in scope for n in endpoints)
+            if touches_scope:
                 measurements.append(measure)
+                if not all(isinstance(n, str) and n in nodes for n in endpoints):
+                    unresolved += 1
     return {
         "frame_id": frame,
         "name": nodes[frame].get("name"),
@@ -409,6 +415,7 @@ def build_parser():
     pages.add_argument("--file", required=True, help="Figma 文件 key 或 HTTPS 设计链接")
     pages.add_argument("--version", help="可选的固定 Figma 版本 ID")
     pages.add_argument("--keychain-service", help="可选的 macOS 钥匙串 service 名称")
+    pages.add_argument("--keychain-account", help="钥匙串中令牌对应的账号")
 
     fetch = commands.add_parser("fetch", help="获取页面快照、画板参考图和选定的标记素材")
     fetch.add_argument("--file", required=True, help="Figma 文件 key 或 HTTPS 设计链接")
@@ -421,14 +428,17 @@ def build_parser():
     fetch.add_argument("--out", required=True, type=Path, help="本地快照目录，可复用既有目录")
     fetch.add_argument("--offline", action="store_true", help="仅验证已有快照和缓存，不请求 Figma")
     fetch.add_argument("--keychain-service", help="可选的 macOS 钥匙串 service 名称")
+    fetch.add_argument("--keychain-account", help="钥匙串中令牌对应的账号")
     return parser
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
+        if args.keychain_account and not args.keychain_service:
+            raise ValueError("--keychain-account 需与 --keychain-service 一起使用。")
         file_key, version = parse_file(args.file, args.version)
-        client = None if getattr(args, "offline", False) else FigmaREST(args.keychain_service)
+        client = None if getattr(args, "offline", False) else FigmaREST(args.keychain_service, args.keychain_account)
         if args.command == "pages":
             if client is None:
                 raise ValueError("pages 命令需要在线连接 Figma REST API。")

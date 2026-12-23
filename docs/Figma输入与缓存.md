@@ -28,7 +28,7 @@
   --out outputs/design-review/YYYY-MM-DD/页面/figma-input --offline
 ```
 
-命令行令牌由环境变量 `FIGMA_TOKEN` 提供，或通过 `--keychain-service` 从 macOS 钥匙串读取指定 service。不要把令牌粘贴进命令、写入仓库或保存到快照。用户可在终端中先安全设置环境变量，再运行命令。
+命令行令牌由环境变量 `FIGMA_TOKEN` 提供，或通过 `--keychain-service` 从 macOS 钥匙串读取指定 service；若同一 service 下有多个条目，再用 `--keychain-account` 指定账号。不要把令牌粘贴进命令、写入仓库或保存到快照。用户可在终端中先安全设置环境变量，再运行命令。
 
 首次读取时保存 Figma 返回的版本，并将页面树、参考图和资源绑定到同一版本。`manifest.json` 记录版本、快照哈希、画板范围、注释与测量的读取状态、标记素材和渲染结果。复用目录时脚本校验页面树 SHA-256，缓存损坏或版本不匹配会停止，需用新目录重新读取。`figma-page.json` 是 `list-assets` 和 `check-assets` 所需的完整 CANVAS 图层树。
 
