@@ -26,6 +26,8 @@
 
 REST 获取版本固定的完整页面树、Export/Slice 清单、参考渲染图和指定素材。评论通过 `figma-comments` 或 Figma 界面读取。MCP 保留给组件/变量语义、实现映射和疑难局部上下文。Annotation、Measurement 未返回或范围不明时补查界面。命令、令牌保护、缓存校验与原生导出回退见[操作说明](docs/Figma输入与缓存.md)。
 
+## 正式验收文档
+
 首轮逐项核验及零问题时的二次复核均完成后，将已确认且已合并的问题保存到 `review.json` 的 `issues` 列表。每项填写 `id`、`device`、`description`、`priority` 和局部对位证据图片路径 `evidence`。`status` 省略时为「待修复」。间距问题使用 `"category": "间距"`，有 Dev Mode 备注截图时填 `spacing_evidence`。图片相对路径以 JSON 所在目录为基准。只有覆盖项全部闭合、候选逐项处理且复核仍无差异时，才填写 `"issues": []`。
 
 ```bash

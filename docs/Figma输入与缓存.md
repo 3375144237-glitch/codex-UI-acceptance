@@ -28,9 +28,11 @@
   --out outputs/design-review/YYYY-MM-DD/页面/figma-input --offline
 ```
 
-命令行令牌由环境变量 `FIGMA_TOKEN` 提供，或通过 `--keychain-service` 从 macOS 钥匙串读取指定 service；若同一 service 下有多个条目，再用 `--keychain-account` 指定账号。不要把令牌粘贴进命令、写入仓库或保存到快照。用户可在终端中先安全设置环境变量，再运行命令。
+命令行令牌由环境变量 `FIGMA_TOKEN` 提供，或通过 `--keychain-service` 从 macOS 钥匙串读取指定 service。同一 service 下有多个条目时，再用 `--keychain-account` 指定账号。不要把令牌粘贴进命令、写入仓库或保存到快照。用户可在终端中先安全设置环境变量，再运行命令。
 
-首次读取时保存 Figma 返回的版本，并将页面树、参考图和资源绑定到同一版本。`manifest.json` 记录版本、快照哈希、画板范围、注释与测量的读取状态、标记素材和渲染结果。复用目录时脚本校验页面树 SHA-256，缓存损坏或版本不匹配会停止，需用新目录重新读取。`figma-page.json` 是 `list-assets` 和 `check-assets` 所需的完整 CANVAS 图层树。
+首次读取时保存 Figma 返回的版本，并将页面树、参考图和资源绑定到同一版本。`manifest.json` 记录版本、快照哈希、画板范围、注释与测量的读取状态、标记素材和渲染结果。复用目录时脚本校验页面树 SHA-256，图层快照变化或版本不匹配会停止，需用新目录重新读取。图片缺失或哈希不匹配时，离线模式标为未就绪，在线模式重新下载对应文件。`figma-page.json` 是 `list-assets` 和 `check-assets` 所需的完整 CANVAS 图层树。
+
+命令返回 `ready: true` 只表示所选画板参考图及本次指定的素材已下载，不包括评论读取、切图内容核实或逐元素验收。`review_status` 始终为 `not_reviewed`。未请求的素材不会自动下载。渲染被接口缩小或所选设置不能复现时应核对原生导出。请求失败会保留已完成的同版本快照和文件，再次使用同一目录只续取缺少的内容。429 时遵从返回的等待提示，避免循环重试。普通评论独立读取，不能保证与历史设计版本对应，应另记读取时间和适用范围。
 
 先从树中核对全部 `SLICE`、非空 `exportSettings`、折叠子层和与画板相交的画布外 Slice。`--asset-id` 只对清单里的节点生效。多个导出设置时用 `--asset-setting "NODE_ID=INDEX"` 明确选项，序号按 `exportSettings` 从 0 开始。未指定时优先选择首个 PNG 设置。REST 图片只作为候选，必须核对导出格式和倍率、原始区域、图内内容及尺寸。API 无法忠实复现设置时，manifest 标为 `needs_native_export`，应在 Figma 中原生导出并用原文件。不能直接将 REST 候选当作通过 `check-assets` 的设计原件。
 
@@ -46,3 +48,5 @@
 | 间距问题的真实 Dev Mode 证据截图 | Figma Dev Mode | REST 或 MCP 读数都不能代替仓库要求的界面截图。 |
 
 获取可见设计结果后，仍按 Skill 逐页、逐状态逐元素核对。自动差异只帮助定位，不证明全页已验收。页面树和 REST 渲染图也不能证明字形、平台字体、所有交互状态或设备兼容性正确。将未核实的视口、状态、评论、注释和测量范围明确留在 `review.json`。
+
+接口参数和 Measurement 数据结构参考 [Figma 官方 REST OpenAPI 规范](https://github.com/figma/rest-api-spec/blob/main/openapi/openapi.yaml)。

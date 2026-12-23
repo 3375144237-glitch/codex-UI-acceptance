@@ -43,7 +43,16 @@ def parse_file(value, version):
                 or len(parts) < 2 or parts[0] not in {"design", "file", "proto"}):
             raise ValueError("请输入 Figma 文件 key 或 HTTPS 设计链接。")
         query = parse_qs(url.query)
-        key = query.get("branch-id", [parts[1]])[0]
+        key = parts[1]
+        if len(parts) >= 3 and parts[2] == "branch":
+            if len(parts) < 4:
+                raise ValueError("Figma 分支链接缺少分支 key。")
+            key = parts[3]
+        branch_key = query.get("branch-id", [None])[0]
+        if branch_key:
+            if key != parts[1] and branch_key != key:
+                raise ValueError("链接中的分支 key 不一致。")
+            key = branch_key
         link_version = query.get("version-id", [None])[0]
         if link_version and version and link_version != version:
             raise ValueError("链接版本与 --version 不一致。")
@@ -103,7 +112,7 @@ class FigmaREST:
         except HTTPError as error:
             try:
                 if error.code == 429:
-                    delay = error.headers.get("Retry-After", "")
+                    delay = (error.headers or {}).get("Retry-After", "")
                     hint = f"建议等待 {delay} 秒后" if re.fullmatch(r"[0-9]{1,8}", delay) else "请稍后"
                     raise ValueError(f"{label}触发 Figma REST 限流（429）。{hint}用同一目录重试。") from None
                 message = " 请检查文件权限与令牌授权。" if error.code in {401, 403, 404} else ""
@@ -207,19 +216,18 @@ def _describe_scope(canvas, frame):
     ]
     measures = canvas.get("measurements")
     measurements = []
-    unresolved = 0
+    unresolved = []
     if isinstance(measures, list):
         for measure in measures:
             if not isinstance(measure, dict):
-                unresolved += 1
+                unresolved.append(measure)
                 continue
             endpoints = [(measure.get(end) or {}).get("nodeId") if isinstance(measure.get(end), dict)
                          else None for end in ("start", "end")]
-            touches_scope = any(isinstance(n, str) and n in scope for n in endpoints)
-            if touches_scope:
+            if not all(isinstance(n, str) and n in nodes for n in endpoints):
+                unresolved.append(measure)
+            if any(isinstance(n, str) and n in scope for n in endpoints):
                 measurements.append(measure)
-                if not all(isinstance(n, str) and n in nodes for n in endpoints):
-                    unresolved += 1
     return {
         "frame_id": frame,
         "name": nodes[frame].get("name"),
@@ -231,7 +239,8 @@ def _describe_scope(canvas, frame):
         "measurements": {
             "status": ("needs_scope_confirmation" if unresolved else "read")
             if isinstance(measures, list) else "not_returned",
-            "unresolved_page_entries": unresolved, "entries": measurements,
+            "unresolved_page_entries": len(unresolved), "unresolved_entries": unresolved,
+            "entries": measurements,
         },
         "comments": {"status": "separate", "source": "figma-comments or Figma UI"},
         "marked_assets": sorted(markers),
@@ -351,6 +360,7 @@ def _fetch_design(client, file_key, page_id, frames, out, version, offline, asse
         raise ValueError(f"请求的素材不在目标画板的 Export/Slice 清单内：{', '.join(sorted(unknown))}")
     manifest = {
         "schema_version": 1, "source": "figma-rest", "file_key": file_key, "version": version,
+        "review_status": "not_reviewed",
         "page_id": page_id, "captured_at": captured_at, "snapshot": canvas_path.name,
         "snapshot_sha256": hashlib.sha256(raw_canvas).hexdigest(),
         "scopes": scopes, "assets": list(assets.values()), "renders": list(cached.values()),
@@ -466,6 +476,8 @@ def main(argv=None):
             "manifest": str(args.out / "manifest.json"),
             "version": manifest["version"],
             "ready": ready,
+            "ready_scope": "requested_downloads_only",
+            "review_status": "not_reviewed",
             "references": [scope["reference"] for scope in manifest["scopes"]],
             "assets": manifest["assets"],
         }, ensure_ascii=False, indent=2))
