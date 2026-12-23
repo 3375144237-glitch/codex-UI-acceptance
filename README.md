@@ -10,6 +10,7 @@
 - 设计图可放 `screenshots/design/`，设备图可放 `screenshots/device/`，也可向命令传入其他本机路径；原图保持不变。
 - 默认交付 `验收问题.xlsx`，内含「验收问题」一张表。输入副本、归一图、叠图、`review.json`、覆盖进度和待确认文案归档在本地 `outputs/design-review/<日期>/<页面-设备>/`。`work/` 存临时分析与草稿。
 - 每轮按节点类型 `SLICE` 识别切片，按非空 `exportSettings` 识别 Export。任一标记都按原设置或原范围整块导出，优先使用 PNG，保留子层和文字。实现交付前运行 `check-assets`，正式出表的 `export` 自动核对。参见[切图核对说明](docs/切图核对.md)。
+- Figma 数据采集默认使用 `scripts/figma_source.py` 的 REST API 入口，完整页面树、版本和参考渲染图保存后由本地工具重复使用。REST 不替代 Figma 评论脚本、必要的 Dev Mode 间距截图或疑难局部的 MCP 设计上下文。详见下方「Figma 输入与缓存」。
 - 同状态、同尺度下已确认的视觉差异和字体差异全部写入验收文档。像素差和几何重合度用于定位和测量，精确差值未知时按可见表现登记。字体核对实际渲染字形和字体属性，卡片分别核对可见外框、描边对齐和内容区。详见 Skill 的「逐元素验收」和「字体与描边核验」。
 - 首次交付前，由 Codex 按页面、状态和设备逐项检查，并从实际截图反查设计稿。通过项保留在内部覆盖记录，正式问题表只列实际发现的视觉差异。首轮零问题时再做一遍独立复核；未完成逐项检查或仍有未处理候选时，不得以空表作为已验收结论。详见 Skill 的「首轮验收覆盖」。
 - 原因暂不明确的已确认差异，只描述截图中可见的差异，不猜测根因，问题状态标为「待修复」。最终回复用一句话概述检查范围、完成情况、问题数量和未验收范围，不另建验收结论文件。
@@ -20,6 +21,10 @@
 - 在 Codex 中打开仓库，读取 `.agents/skills/ui-design-review/SKILL.md` 和同目录的 `COPY-CLASSIFICATION.md`，按规则完成首轮验收。解压分享包时保留隐藏目录 `.agents`。单独运行 Python 命令可准备对比图、整理记录和导出表格。
 - 截图处理和 Excel 导出使用 Python 3.9 或更新版本，以及 `requirements.txt` 中的 Pillow 和 openpyxl。macOS/Linux 用 `python3 -m venv .venv`，Windows 用 `py -3 -m venv .venv`。创建后执行 `.venv/bin/python -m pip install -r requirements.txt`，Windows 以 `.venv\Scripts\python.exe` 替换 `.venv/bin/python`。中文证据标注需要系统中文字体。
 - 用 Figma 链接验收时，接收方账号需要文件访问权限，需读取评论、注释和测量。原环境的 `~/.codex/bin/figma-comments` 及凭据在仓库外，可用有权限的 Figma 界面或评论工具。间距问题的备注证据来自 Figma Dev Mode。直验研发链接还需要可以访问目标页面并采集截图的浏览器，以及该页面要求的内网或登录权限。已有设计图和设备截图时可直接用于本地对比。
+
+## Figma 输入与缓存
+
+REST 获取版本固定的完整页面树、Export/Slice 清单、参考渲染图和指定素材。评论通过 `figma-comments` 或 Figma 界面读取。MCP 保留给组件/变量语义、实现映射和疑难局部上下文。Annotation、Measurement 未返回或范围不明时补查界面。命令、令牌保护、缓存校验与原生导出回退见[操作说明](docs/Figma输入与缓存.md)。
 
 首轮逐项核验及零问题时的二次复核均完成后，将已确认且已合并的问题保存到 `review.json` 的 `issues` 列表。每项填写 `id`、`device`、`description`、`priority` 和局部对位证据图片路径 `evidence`。`status` 省略时为「待修复」。间距问题使用 `"category": "间距"`，有 Dev Mode 备注截图时填 `spacing_evidence`。图片相对路径以 JSON 所在目录为基准。只有覆盖项全部闭合、候选逐项处理且复核仍无差异时，才填写 `"issues": []`。
 
