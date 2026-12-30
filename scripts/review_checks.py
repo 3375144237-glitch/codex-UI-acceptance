@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -155,19 +157,19 @@ def validate_coverage(review, base):
     return len(coverage)
 
 
-def validate_candidate_review(review):
-    """Require an explicit disposition for each automatically detected pixel candidate."""
-    findings = _index(review.get("findings", []), ("id",), "像素差异候选")
+def validate_candidate_review(review, *, allow_unverified=False):
+    """Require an explicit disposition for each automatically detected candidate."""
+    findings = _index(review.get("findings", []), ("id",), "自动差异候选")
     decisions = _index(review.get("candidate_review", []), ("candidate_id",), "候选核验记录")
     issues = _index(review.get("issues", []), ("id",), "正式问题")
     missing = findings.keys() - decisions.keys()
     if missing:
-        raise ValueError(f"像素差异候选尚未逐项核验：{'、'.join(sorted(missing)[:5])}。")
+        raise ValueError(f"自动差异候选尚未逐项核验：{'、'.join(sorted(missing)[:5])}。")
     extra = decisions.keys() - findings.keys()
     if extra:
         raise ValueError(f"候选核验记录引用了不存在的候选：{'、'.join(sorted(extra)[:5])}。")
     for candidate_id, row in decisions.items():
-        context = f"像素差异候选 {candidate_id}"
+        context = f"自动差异候选 {candidate_id}"
         result = row.get("result")
         note = _text(row, "note", context)
         ids = _linked_issue_ids(row, context)
@@ -179,8 +181,11 @@ def validate_candidate_review(review):
                 raise ValueError(f"{context} 确认无差异时不能关联问题 ID。")
             if not note:
                 raise ValueError(f"{context} 须填写排除依据。")
+        elif result == "未验收" and allow_unverified and review.get("review_status") == "部分验收":
+            if ids:
+                raise ValueError(f"{context} 未验收时不能关联正式问题 ID。")
         else:
-            raise ValueError(f"{context} 的结果须为「登记问题」或「确认无差异」。")
+            raise ValueError(f"{context} 须登记问题或确认无差异。新网页流程可在部分验收时明确标为「未验收」。")
     return len(findings)
 
 
@@ -193,7 +198,7 @@ def _read_original_issues(path):
         if workbook.sheetnames != ["验收问题"]:
             raise ValueError("请使用原始正式验收表（唯一页签「验收问题」）。")
         rows = workbook.active.iter_rows(min_col=1, max_col=6, values_only=True)
-        if list(next(rows, ())) != FINAL_HEADERS:
+        if workbook.active.max_column != len(FINAL_HEADERS) or list(next(rows, ())) != FINAL_HEADERS:
             raise ValueError("原验收表表头与正式六列不一致。")
         items = {}
         for _, _, description, _, status, _ in rows:
@@ -252,6 +257,112 @@ def load_fix_baseline(path):
     return baseline
 
 
+FIX_CHECK_KEY = ("issue_id", "scope", "node_id", "criterion_id")
+REGRESSION_REGION = "相邻区域与共用组件"
+
+
+def _finite(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def locked_fix_checks(baseline, plan, base):
+    """Freeze the original criteria, scope, and before/design regions before repair."""
+    issues = _index(baseline["issues"], ("id",), "修前问题记录")
+    criteria = {}
+    for issue in {item[0] for item in plan}:
+        rows = _index(issues[issue].get("repair_criteria"), ("id",), f"{issue} 修前 repair_criteria")
+        if not rows:
+            raise ValueError(f"{issue} 须逐条补齐原差异的 repair_criteria，再建立复验清单。")
+        for criterion_id, row in rows.items():
+            context = f"{issue} / {criterion_id}"
+            _text(row, "expectation", context)
+            kind = row.get("kind")
+            if kind == "numeric":
+                if (not _finite(row.get("expected")) or not _finite(row.get("tolerance"))
+                        or row["tolerance"] < 0):
+                    raise ValueError(f"{context} 须锁定有限的设计值与非负容差。")
+                _text(row, "unit", context)
+                if "measurement_id" in row:
+                    _text(row, "measurement_id", context)
+            elif kind != "visual":
+                raise ValueError(f"{context} 的 kind 须为 numeric 或 visual。")
+            if "requires_independent_review" in row and type(row["requires_independent_review"]) is not bool:
+                raise ValueError(f"{context} 的独立复核标记须为布尔值。")
+        criteria[issue] = rows
+    instances = {}
+    for row in baseline["coverage"]:
+        if row.get("result") == "差异":
+            for issue in _linked_issue_ids(row, "修前差异"):
+                instances[(issue, row["scope"], row["node_id"])] = row
+    references = Evidence(base)
+    fingerprints = {}
+    result = []
+    for issue, _, scope, node in plan:
+        instance = instances[(issue, scope, node)]
+        captured = {}
+        for field, role in (("design", "design"), ("actual", "before")):
+            path, bbox = references.region(instance, field, f"{issue} / {scope} / {node}")
+            if path not in fingerprints:
+                fingerprints[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+            captured[role] = {"image": str(path), "bbox": bbox, "sha256": fingerprints[path]}
+        if captured["design"]["image"] == captured["before"]["image"]:
+            raise ValueError(f"{issue} 的修前设计和实际须引用不同原图。")
+        for criterion_id, criterion in criteria[issue].items():
+            result.append({"issue_id": issue, "scope": scope, "node_id": node, "criterion_id": criterion_id,
+                           "criterion": criterion, **captured})
+    return result
+
+
+def _same_region(before, after):
+    if before[1][2:] != after[1][2:]:
+        return False
+    def pixels(region):
+        path, (x, y, w, h) = region
+        with Image.open(path) as image:
+            return image.convert("RGB").crop((x, y, x + w, y + h)).tobytes()
+    return pixels(before) == pixels(after)
+
+
+def _check_criterion(result, requirement, evidence, context, hashes):
+    def verify_reference(role):
+        locked = requirement[role]
+        path, box = evidence.region(requirement, role, context)
+        if path not in hashes:
+            hashes[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if hashes[path] != locked["sha256"]:
+            raise ValueError(f"{context} 的修前设计或运行原图已变化。")
+        return path, box
+
+    before = verify_reference("before")
+    design = verify_reference("design")
+    current_design, current_box = evidence.region(result, "design", context)
+    if current_design not in hashes:
+        hashes[current_design] = hashlib.sha256(current_design.read_bytes()).hexdigest()
+    if current_box != design[1] or hashes[current_design] != hashes[design[0]]:
+        raise ValueError(f"{context} 须引用锁定的同一设计区域。")
+    after = evidence.region(result, "after", context)
+    if after[0] in {design[0], current_design, before[0]}:
+        raise ValueError(f"{context} 须引用修后实际运行原图。")
+    criterion = requirement["criterion"]
+    if criterion["kind"] == "numeric":
+        observed = result.get("observed")
+        if not _finite(observed):
+            raise ValueError(f"{context} 缺少有效的修后实测值 observed。")
+        if not criterion.get("measurement_id"):
+            evidence.region(result, "measurement_evidence", context)
+        if result["result"] == "通过" and abs(observed - criterion["expected"]) > criterion["tolerance"]:
+            raise ValueError(f"{context} 修后实测仍超过锁定容差，不能标为通过。")
+    elif result["result"] == "通过" and _same_region(before, after):
+        raise ValueError(f"{context} 修后区域与修前截图像素相同，不能标为通过。")
+    if result["result"] == "通过" and criterion.get("requires_independent_review"):
+        confirmation = result.get("independent_review")
+        if not isinstance(confirmation, dict):
+            raise ValueError(f"{context} 缺少独立复核结论，不能标为通过。")
+        _text(confirmation, "reviewer", f"{context} 的独立复核")
+        _text(confirmation, "note", f"{context} 的独立复核")
+    return after
+
+
 def validate_fix(review, base: Path, *, complete=True):
     """Verify each original open issue instance and three-way checks on affected regions."""
     fix = review.get("fix")
@@ -269,7 +380,9 @@ def validate_fix(review, base: Path, *, complete=True):
     assets = baseline.get("asset_review")
     before_scopes = _index(assets.get("scopes") if isinstance(assets, dict) else None, ("scope",), "修前范围")
     default_scope = next(iter(before_scopes)) if len(before_scopes) == 1 else None
-    expected = set()
+    locked = _index(baseline.get("locked_fix_checks"), FIX_CHECK_KEY, "修前锁定的逐差异复验清单")
+    expected = locked.keys()
+    expected_instances = set()
     before_images = {}
     for row in _rows(baseline.get("coverage"), "修前覆盖记录"):
         scope = row.get("scope") or default_scope
@@ -285,27 +398,36 @@ def validate_fix(review, base: Path, *, complete=True):
             if not isinstance(scope, str) or scope not in before_scopes:
                 raise ValueError("修前差异缺少有效范围。")
             node = _text(row, "node_id", "修前差异")
-            expected.update((issue_id, scope, node) for issue_id in ids)
-    if unmapped := target - {key[0] for key in expected}:
+            expected_instances.update((issue_id, scope, node) for issue_id in ids)
+    if unmapped := target - {key[0] for key in expected_instances}:
         raise ValueError(f"修前记录缺少问题实例：{'、'.join(sorted(unmapped))}。")
-    checks = _index(fix.get("checks"), ("issue_id", "scope", "node_id"), "修复复验 checks")
+    if expected_instances != {key[:3] for key in expected}:
+        raise ValueError("锁定的修复清单与原表的问题实例不一致，请重新执行 fix-plan。")
+    checks = _index(fix.get("checks"), FIX_CHECK_KEY, "修复复验 checks")
     if extra := checks.keys() - expected:
         raise ValueError(f"修复记录含原表或修前覆盖中不存在的实例：{sorted(extra)[0]}。")
     issues = _index(review.get("issues"), ("id",), "本轮问题记录")
     evidence = Evidence(base)
+    hashes = {}
     passed = set()
     failed_scopes = set()
     regressions = _index(fix.get("regressions"), ("scope", "region"), "回归检查 regressions")
     for (scope, region), row in regressions.items():
         context = f"{scope} / {region} 回归检查"
+        if scope not in before_scopes:
+            raise ValueError(f"{context} 超出修前范围。")
         result = row.get("result")
         _text(row, "note", context)
         if result not in ("无新增或加重", "新增或加重", "未复验"):
             raise ValueError(f"{context} 缺少有效结论。")
         if result != "未复验":
+            if row["note"].strip() == "尚未复验":
+                raise ValueError(f"{context} 须填写实际复核结论。")
             sources = [evidence.region(row, role, context)[0] for role in ("design", "before", "after")]
             if len(set(sources)) != 3 or sources[2] in before_images.get(scope, ()):
                 raise ValueError(f"{context} 须分别引用设计稿、修前和修后原图。")
+            if sources[1] not in before_images.get(scope, ()):
+                raise ValueError(f"{context} 须引用该范围原有效的修前截图。")
         if result != "无新增或加重":
             failed_scopes.add(scope)
         if result == "新增或加重":
@@ -314,20 +436,38 @@ def validate_fix(review, base: Path, *, complete=True):
                 raise ValueError(f"{context} 发现的退步须关联尚未关闭的问题。")
 
     for key, row in checks.items():
-        issue, scope, node = key
-        context = f"{issue} / {scope} / {node}"
+        issue, scope, node, criterion = key
+        context = f"{issue} / {scope} / {node} / {criterion}"
         result = row.get("result")
         _text(row, "note", context)
-        if result not in ("通过", "仍有差异", "未复验"):
+        if row.get("criterion") != locked[key]["criterion"]:
+            raise ValueError(f"{context} 的原始验收条件已被修改。")
+        if result not in ("通过", "仍有差异", "未复验", "待独立复核"):
             raise ValueError(f"{context} 缺少有效复验结论。")
-        if result != "未复验":
-            design = evidence.region(row, "design", context)[0]
-            after = evidence.region(row, "after", context)[0]
-            if design == after or after in before_images.get(scope, ()):
+        if result in ("通过", "仍有差异"):
+            if row["note"].strip() == "尚未复验":
+                raise ValueError(f"{context} 须填写逐项复核结论。")
+            after_path, after_box = _check_criterion(row, locked[key], evidence, context, hashes)
+            if after_path in before_images.get(scope, ()):
                 raise ValueError(f"{context} 须引用修后实际运行原图。")
+            criterion_spec = locked[key]["criterion"]
+            if measurement_id := criterion_spec.get("measurement_id"):
+                measurements = [item for item in review.get("web_measurements", [])
+                                if item.get("id") == measurement_id]
+                if (not baseline.get("web_review_origin") or not review.get("web_review_origin")
+                        or len(measurements) != 1 or measurements[0].get("actual") != row["observed"]
+                        or measurements[0].get("unit") != criterion_spec["unit"]
+                        or measurements[0].get("expected") != criterion_spec["expected"]
+                        or (result == "通过" and measurements[0].get("status") != "容差内")):
+                    raise ValueError(f"{context} 与本轮采集的同项实测记录不一致。")
+                measured_path, (x, y, w, h) = evidence.region(measurements[0], "actual_evidence", context)
+                left, top, width, height = after_box
+                if (measured_path != after_path or x < left or y < top
+                        or x + w > left + width or y + h > top + height):
+                    raise ValueError(f"{context} 实测区域须落在该项修后证据范围内。")
         if result == "通过":
             passed.add(key)
-    unchecked_scopes = {key[1] for key in expected} - {key[0] for key in regressions}
+    unchecked_scopes = {key[1] for key in expected if (key[1], REGRESSION_REGION) not in regressions}
     blocked_scopes = failed_scopes | unchecked_scopes
     unfinished = (expected - passed) | {key for key in expected if key[1] in blocked_scopes}
     pending = {key[0] for key in unfinished}
@@ -340,7 +480,7 @@ def validate_fix(review, base: Path, *, complete=True):
         ):
             raise ValueError(f"{issue_id} 缺少通过的修复或回归证据，不能标为「已修复」。")
     if (complete or review.get("review_status") != "部分验收") and (pending or blocked_scopes):
-        details = [f"{issue} / {scope} / {node}" for issue, scope, node in sorted(unfinished)]
+        details = [" / ".join(key) for key in sorted(unfinished)]
         details += sorted(blocked_scopes)
         details += sorted(pending - {key[0] for key in unfinished})
         raise ValueError(f"仍有问题实例或回归范围未通过：{'、'.join(details)}。")

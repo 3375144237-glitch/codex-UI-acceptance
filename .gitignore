@@ -13,4 +13,7 @@ screenshots/design/*
 config/local.yaml
 copy-registry.json
 review.json
+official-report.json
+official-report.lock
+fix-plan-*.json
 *.xlsx

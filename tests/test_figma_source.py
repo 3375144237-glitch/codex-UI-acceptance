@@ -179,6 +179,29 @@ class CacheAndFailureTests(unittest.TestCase):
         self.fetch(asset_ids=["1:2"])
         self.assertEqual(self.client.calls, calls)
 
+    def test_truncated_page_rebuilds_complete_tree_at_one_version(self):
+        full = page_tree()
+        frame = full["children"][0]
+        leaves = {child["id"]: child for child in frame["children"]}
+        seen = []
+
+        def get(path, ids, version=None, depth=None):
+            seen.append((ids, version, depth))
+            if ids in {"0:1", "1:1"} and depth is None:
+                raise figma_source.IncompleteResponse("synthetic truncation")
+            if ids == "0:1":
+                nodes = {ids: {**full, "children": [{"id": "1:1"}]}}
+            elif ids == "1:1":
+                nodes = {ids: {**frame, "children": [{"id": key} for key in leaves]}}
+            else:
+                nodes = {key: leaves[key] for key in ids.split(",")}
+            return {"version": "42", "nodes": {key: {"document": node} for key, node in nodes.items()}}
+
+        canvas, version = figma_source._read_page(Mock(get=get), "abc", "0:1", None)
+        self.assertEqual(canvas, full)
+        self.assertEqual(version, "42")
+        self.assertTrue(all(version == "42" for _, version, _ in seen[2:]))
+
     def test_corrupt_render_is_missing_offline_and_redownloaded_online(self):
         self.fetch()
         reference = self.out / "references/1-1@2x.png"

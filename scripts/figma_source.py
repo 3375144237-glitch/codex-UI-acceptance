@@ -12,6 +12,7 @@ import tempfile
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -74,6 +75,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class IncompleteResponse(ValueError):
+    pass
+
+
 class FigmaREST:
     def __init__(self, keychain_service=None, keychain_account=None):
         self.keychain_service = keychain_service
@@ -119,6 +124,8 @@ class FigmaREST:
                 raise ValueError(f"{label}请求失败（HTTP {error.code}）。{message}") from None
             finally:
                 error.close()
+        except IncompleteRead:
+            raise IncompleteResponse(f"{label}响应中途截断。") from None
         except (URLError, TimeoutError):
             raise ValueError(f"{label}请求超时或无法连接。") from None
 
@@ -177,6 +184,43 @@ def list_pages(client, file_key, version):
         "version": _version(data, version),
         "pages": [{"id": page["id"], "name": page["name"]} for page in pages if page.get("type") == "CANVAS"],
     }
+
+
+def _read_page(client, key, page, version):
+    def request(ids, depth=None):
+        nonlocal version
+        params = {"ids": ",".join(ids), "version": version}
+        if depth is not None:
+            params["depth"] = depth
+        data = client.get(f"files/{key}/nodes", **params)
+        version = _version(data, version)
+        result = []
+        for nid in ids:
+            node = ((data.get("nodes") or {}).get(nid) or {}).get("document")
+            if not isinstance(node, dict) or node.get("id") != nid:
+                raise ValueError(f"Figma REST 未返回节点 {nid}，不能保存为完整页面树。")
+            result.append(node)
+        return result
+
+    def subtree(ids):
+        try:
+            return request(ids)
+        except IncompleteResponse:
+            if len(ids) > 1:
+                middle = len(ids) // 2
+                return subtree(ids[:middle]) + subtree(ids[middle:])
+            return [rebuild(ids[0])]
+
+    def rebuild(nid):
+        node, = request([nid], depth=1)
+        children = [child["id"] for child in node.get("children", [])]
+        if children:
+            node["children"] = [child for start in range(0, len(children), 20)
+                                for child in subtree(children[start:start + 20])]
+        return node
+
+    canvas, = subtree([page])
+    return canvas, version
 
 
 def _asset_preset(node, formats, selected=None):
@@ -319,9 +363,7 @@ def _fetch_design(client, file_key, page_id, frames, out, version, offline, asse
             raise ValueError("离线模式找不到既有 Figma 快照。")
         if any(path.name != ".fetch.lock" for path in out.iterdir()):
             raise ValueError("--out 必须是空目录或既有 Figma 快照目录。")
-        data = client.get(f"files/{file_key}/nodes", ids=page_id, version=version)
-        version = _version(data, version)
-        canvas = ((data.get("nodes") or {}).get(page_id) or {}).get("document")
+        canvas, version = _read_page(client, file_key, page_id, version)
         raw_canvas = (json.dumps(canvas, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         captured_at = datetime.now(timezone.utc).isoformat()
     if not isinstance(canvas, dict) or canvas.get("id") != page_id or canvas.get("type") != "CANVAS":

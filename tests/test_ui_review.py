@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 from openpyxl import load_workbook
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import internal_review_reports
 import ui_review
 
 
@@ -147,6 +148,7 @@ class WorkbookTests(unittest.TestCase):
             }
             (session / "review.json").write_text(json.dumps(review, ensure_ascii=False), encoding="utf-8")
             report = ui_review.generate_report(session, review)
+            self.assertEqual(report, session / "internal" / "内部候选核查.xlsx")
             workbook = load_workbook(report)
             sheet = workbook["验收记录"]
             self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)], ui_review.VISIBLE_HEADERS)
@@ -159,13 +161,18 @@ class WorkbookTests(unittest.TestCase):
             self.assertEqual(detail_sheet.cell(2, 2).value, "布局与对齐")
             self.assertEqual(detail_sheet.cell(2, 3).value, "首页/默认态、首页/长文案")
             self.assertEqual(detail_sheet.cell(1, 10).value, "证据图")
+            self.assertTrue((report.parent / detail_sheet.cell(2, 10).value).is_file())
             sheet.cell(2, 3, "手动修订后的描述")
             sheet.cell(2, 4, "P2")
             sheet.cell(2, 5, "修复中")
             sheet.cell(2, 6, "保留备注")
             workbook.save(report)
 
+            legacy = session / "report.xlsx"
+            report.rename(legacy)
+            legacy_bytes = legacy.read_bytes()
             ui_review.generate_report(session, review)
+            self.assertEqual(legacy.read_bytes(), legacy_bytes)
             updated = load_workbook(report)["验收记录"]
             self.assertEqual(updated.cell(2, 3).value, "手动修订后的描述")
             self.assertEqual(updated.cell(2, 4).value, "P2")
@@ -250,6 +257,7 @@ class WorkbookTests(unittest.TestCase):
             )
 
             report = ui_review.generate_batch_report(root)
+            self.assertEqual(report, root.resolve() / "internal" / "内部批次核查.xlsx")
             workbook = load_workbook(report)
             self.assertEqual(workbook.sheetnames, ["验收记录", "问题详情", "截图清单"])
             sheet = workbook["验收记录"]
@@ -270,6 +278,8 @@ class WorkbookTests(unittest.TestCase):
             self.assertTrue(coverage.cell(4, 8).hyperlink)
             self.assertTrue(coverage.cell(4, 9).hyperlink)
             self.assertEqual(coverage.cell(4, 9).value, "03-clean/overlay.png")
+            self.assertEqual((report.parent / coverage.cell(4, 9).hyperlink.target).resolve(),
+                             sessions[2].resolve() / "overlay.png")
             self.assertEqual(coverage.cell(5, 3).value, "IMG_4.png")
             self.assertEqual(coverage.cell(5, 6).value, 1)
             self.assertIn("P14-01", coverage.cell(5, 7).value)
@@ -278,7 +288,11 @@ class WorkbookTests(unittest.TestCase):
             sheet.cell(2, 5, "修复中")
             sheet.cell(2, 6, "保留备注")
             workbook.save(report)
+            legacy = root / "问题验收汇总.xlsx"
+            report.rename(legacy)
+            legacy_bytes = legacy.read_bytes()
             ui_review.generate_batch_report(root)
+            self.assertEqual(legacy.read_bytes(), legacy_bytes)
             updated = load_workbook(report)["验收记录"]
             self.assertEqual(updated.cell(2, 5).value, "修复中")
             self.assertEqual(updated.cell(2, 6).value, "保留备注")
@@ -324,7 +338,7 @@ class WorkbookTests(unittest.TestCase):
             self.assertEqual([details.cell(row, 2).value for row in (2, 3)], ["P01-01", "P01-01"])
             self.assertEqual([details.cell(row, 3).value for row in (2, 3)], ["IOS", "安卓"])
             self.assertEqual([details.cell(row, 13).value for row in (2, 3)], ["20, 30, 40, 20"] * 2)
-            self.assertTrue(all((root / details.cell(row, 14).value).is_file() for row in (2, 3)))
+            self.assertTrue(all((report.parent / details.cell(row, 14).value).is_file() for row in (2, 3)))
             self.assertEqual(workbook["截图清单"].max_row, 3)
 
             sheet.cell(2, 6, "保留人工备注")
@@ -407,6 +421,31 @@ class FinalExportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "已存在"):
                 ui_review.export_final_report(review)
 
+    def test_batch_cannot_export_again_to_another_path_even_if_original_is_missing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            review = root / "review.json"
+            review.write_text(json.dumps({
+                "review_status": "已验收", "issues": [],
+                "asset_review": self.empty_asset_review(root),
+                "coverage": self.coverage(root),
+                "zero_review": "重新双向检查画板，确认没有可见差异",
+            }), encoding="utf-8")
+            original = root / "交付" / "客户验收.xlsx"
+            self.assertEqual(ui_review.export_final_report(review, original), original.resolve())
+            alternate_record = root / "同批整理.json"
+            alternate_record.write_bytes(review.read_bytes())
+            alternate_report = root / "第二份.xlsx"
+            for record, output in [(review, alternate_report), (alternate_record, None),
+                                   (review, root / "交付" / "第三份.xlsx")]:
+                with self.assertRaisesRegex(ValueError, "登记已存在"):
+                    ui_review.export_final_report(record, output)
+            self.assertEqual(list(root.rglob("*.xlsx")), [original])
+            original.unlink()
+            with self.assertRaisesRegex(ValueError, "登记已存在"):
+                ui_review.export_final_report(review, alternate_report)
+            self.assertFalse(list(root.rglob("*.xlsx")))
+
     def test_export_rejects_candidate_only_input_but_accepts_an_empty_review(self):
         with tempfile.TemporaryDirectory() as temp:
             review = Path(temp) / "review.json"
@@ -429,6 +468,12 @@ class FinalExportTests(unittest.TestCase):
             self.assertEqual(workbook.active.max_row, 1)
             with self.assertRaisesRegex(ValueError, "请运行 export"):
                 ui_review.generate_batch_report(review.parent, review.with_name("验收问题.xlsx"))
+            renamed = review.with_name("客户验收.xlsx")
+            renamed.write_bytes(review.with_name("验收问题.xlsx").read_bytes())
+            original = renamed.read_bytes()
+            with self.assertRaisesRegex(ValueError, "不会覆盖"):
+                ui_review.generate_batch_report(review.parent, renamed)
+            self.assertEqual(renamed.read_bytes(), original)
 
     def test_export_requires_each_pixel_candidate_to_be_resolved(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -464,7 +509,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(review["device_image"]["size"], [780, 60])
             self.assertFalse(review["automatic_pixel_comparison"])
 
-    def test_compare_command_preserves_sources_and_generates_report(self):
+    def test_compare_and_align_preserve_evidence_and_export_only_one_workbook(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             design_path = base / "design.png"
@@ -494,7 +539,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(review["automatic_pixel_comparison"])
             self.assertEqual(review["device_image"]["size"], [750, 360])
             self.assertGreaterEqual(len(review["findings"]), 1)
-            self.assertTrue((session / "report.xlsx").exists())
+            self.assertFalse(list(session.rglob("*.xlsx")))
+            self.assertEqual(len(list((session / "evidence" / "crops").glob("*.jpg"))), len(review["findings"]))
             self.assertTrue((session / "device-red-layer.png").exists())
             self.assertTrue((session / "overlay-left.png").exists())
             self.assertTrue((session / "overlay-right.png").exists())
@@ -510,9 +556,46 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(updated["overlay"]["alignment"], "right")
             self.assertEqual(updated["overlay"]["offset_y"], 18)
             self.assertEqual(updated["findings"], review["findings"])
-            info = load_workbook(session / "report.xlsx")["验收信息"]
+            self.assertFalse(list(session.rglob("*.xlsx")))
+            path = session / "review.json"
+            self.assertEqual(ui_review.main(["export", "--review", str(path)]), 2)
+            self.assertFalse(list(session.rglob("*.xlsx")))
+            issue_id = "TEST-01"
+            updated.update(
+                review_status="已验收",
+                asset_review=FinalExportTests.empty_asset_review(session),
+                coverage=FinalExportTests.coverage(session, issue_id),
+                candidate_review=[dict(candidate_id=row["id"], result="登记问题",
+                                       note="合成图中的黑块已核实。", issue_id=issue_id) for row in updated["findings"]],
+                issues=[dict(id=issue_id, device="PC", description="多出黑块", priority="P1",
+                             evidence=next((session / "evidence" / "crops").glob("*.jpg")).relative_to(session).as_posix())],
+            )
+            path.write_text(json.dumps(updated, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(ui_review.main(["export", "--review", str(path)]), 0)
+            formal = session / ui_review.FINAL_FILENAME
+            self.assertEqual(list(session.rglob("*.xlsx")), [formal])
+            with formal.open("rb") as source:
+                workbook = load_workbook(source)
+                self.assertEqual(workbook.sheetnames, ["验收问题"])
+                self.assertEqual([cell.value for cell in workbook.active[1]], ui_review.FINAL_HEADERS)
+                self.assertEqual(workbook.active["C2"].value, f"{issue_id} 多出黑块")
+                workbook.close()
+            official_bytes = formal.read_bytes()
+            self.assertEqual(ui_review.main(["report", "--session", str(session)]), 2)
+            self.assertEqual(ui_review.main(["batch-report", "--root", str(session)]), 2)
+            self.assertEqual(list(session.rglob("*.xlsx")), [formal])
+            self.assertEqual(internal_review_reports.main(["report", "--session", str(session)]), 0)
+            self.assertEqual(internal_review_reports.main(["batch-report", "--root", str(session)]), 0)
+            internal = session / "internal" / "内部候选核查.xlsx"
+            batch = session / "internal" / "内部批次核查.xlsx"
+            self.assertEqual(set(session.rglob("*.xlsx")), {formal, internal, batch})
+            info = load_workbook(internal)["验收信息"]
             self.assertEqual(info.cell(9, 2).value, "right")
             self.assertEqual(info.cell(10, 2).value, 18)
+            internal_bytes = internal.read_bytes()
+            self.assertEqual(ui_review.main(["align", "--session", str(session), "--alignment", "center"]), 0)
+            self.assertEqual(formal.read_bytes(), official_bytes)
+            self.assertEqual(internal.read_bytes(), internal_bytes)
 
     def test_long_design_is_cropped_at_matched_y_to_device_viewport_height(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -549,7 +632,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(prepared_design.size, (720, 300))
             self.assertEqual(len(review["findings"]), 0)
             self.assertEqual(review["review_status"], "待逐项验收")
-            info = load_workbook(session / "report.xlsx")["验收信息"]
+            info = load_workbook(ui_review.generate_report(session, review))["验收信息"]
             self.assertEqual(info.cell(6, 1).value, "设计稿参考区段（@2x坐标）")
             self.assertIn("'y': 250", info.cell(6, 2).value)
             self.assertEqual(dict(info.values)["逐项验收进度"], "待逐项验收")

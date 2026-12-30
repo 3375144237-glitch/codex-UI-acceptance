@@ -7,36 +7,55 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import sys
 import tempfile
+from collections import defaultdict
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+from zipfile import BadZipFile
 
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageCms, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from openpyxl import Workbook, load_workbook
 from openpyxl.drawing.image import Image as SheetImage
+from openpyxl.packaging.custom import StringProperty
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.worksheet.datavalidation import DataValidation
 
 if __package__:
+    from . import web_design, web_figma, web_measure, web_review
     from .asset_review import find_asset_markers, validate_asset_review
     from .review_checks import (
-        FINAL_HEADERS, OPEN_STATUSES, Evidence, build_fix_plan, load_fix_baseline,
-        validate_candidate_review, validate_coverage, validate_fix, _linked_issue_ids,
+        FINAL_HEADERS, OPEN_STATUSES, REGRESSION_REGION, FIX_CHECK_KEY, Evidence, build_fix_plan, load_fix_baseline,
+        locked_fix_checks,
+        validate_candidate_review, validate_coverage, validate_fix, _linked_issue_ids, _read_original_issues,
     )
 else:
+    import web_design
+    import web_figma
+    import web_measure
+    import web_review
     from asset_review import find_asset_markers, validate_asset_review
     from review_checks import (
-        FINAL_HEADERS, OPEN_STATUSES, Evidence, build_fix_plan, load_fix_baseline,
-        validate_candidate_review, validate_coverage, validate_fix, _linked_issue_ids,
+        FINAL_HEADERS, OPEN_STATUSES, REGRESSION_REGION, FIX_CHECK_KEY, Evidence, build_fix_plan, load_fix_baseline,
+        locked_fix_checks,
+        validate_candidate_review, validate_coverage, validate_fix, _linked_issue_ids, _read_original_issues,
     )
 
 
 VISIBLE_HEADERS = ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"]
 FINAL_FILENAME = "验收问题.xlsx"
+INTERNAL_DIR = "internal"
+INTERNAL_REPORT = "内部候选核查.xlsx"
+INTERNAL_BATCH_REPORT = "内部批次核查.xlsx"
+REPORT_REGISTRY = "official-report.json"
+REPORT_ID_PROPERTY = "UIAcceptanceReportId"
 PRIORITIES = ["待评估", "P0", "P1", "P2", "P3"]
 STATUSES = ["待确认", "待修复", "修复中", "已修复", "不修复"]
 PENDING_ELEMENT_REVIEW = "待逐项验收"
@@ -418,8 +437,147 @@ def prepare_session(args: argparse.Namespace) -> Path:
     }
     review_path = session / "review.json"
     review_path.write_text(json.dumps(review, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    generate_report(session, review, args.previous_report)
+    for index, finding in enumerate(candidates, 1):
+        issue_id = finding["id"]
+        crop_annotated(device, finding["bbox"], issue_id, _candidate_crop(session, index, issue_id))
     return session
+
+
+def _web_rgb(path: Path) -> Image.Image:
+    with Image.open(path) as source:
+        image = ImageOps.exif_transpose(source)
+        if icc := image.info.get("icc_profile"):
+            try:
+                # Normalize color before comparing pixel values from different sources.
+                profile = ImageCms.getOpenProfile(BytesIO(icc))
+                work = image if image.mode in ("RGB", "RGBA", "CMYK", "LAB", "L") else image.convert("RGB")
+                return ImageCms.profileToProfile(work, profile, ImageCms.createProfile("sRGB"), outputMode="RGB")
+            except ImageCms.PyCMSError as error:
+                raise ValueError(f"{path.name} 的 ICC 配置无法转换，未执行像素比对。") from error
+        return image.convert("RGB")
+
+
+def _component_region(capture, selector, factor, size):
+    target = capture["nodes"].get(selector, {})
+    box = target.get("box")
+    css_width, css_height = capture["css_size"]
+    if not box or not (0 <= box[0] < box[0] + box[2] <= css_width
+                       and 0 <= box[1] < box[1] + box[3] <= css_height):
+        raise ValueError(f"组件选择器 {selector} 须唯一且完整落在网页采集图内。{target.get('reason', '')}")
+    x, y, w, h = box
+
+    def inside(item):
+        bounds = item.get("box")
+        return bounds and (x <= bounds[0] and y <= bounds[1]
+                           and bounds[0] + bounds[2] <= x + w and bounds[1] + bounds[3] <= y + h)
+
+    for field in ("tagged", "images"):
+        if field in capture:
+            capture[field] = [item for item in capture[field] if inside(item)]
+    capture["nodes"] = {key: item if "box" not in item or inside(item)
+                        else {"reason": "所测元素不在本轮组件范围内。"} for key, item in capture["nodes"].items()}
+    return web_measure.scaled_bbox(box, (factor, factor), size)
+
+
+def prepare_web_session(args: argparse.Namespace) -> dict[str, Any]:
+    session = Path(args.out)
+    if session.exists() and any(session.iterdir()) and not web_design.can_resume(session):
+        raise ValueError(f"输出目录非空：{session}。请使用新目录保留原始证据。")
+    if args.mode == "px" and not args.target_width:
+        raise ValueError("PX 模式须提供已核实的 --target-width（设备自身@2x宽度）。")
+    if bool(args.component_selector) != (args.scope == "component"):
+        raise ValueError("组件验收须设置 --scope component 和唯一的 --component-selector。")
+    viewport = web_measure.parse_viewport(args.viewport)
+    session.mkdir(parents=True, exist_ok=True)
+    scope_name = args.page or "初始页面"
+    with tempfile.TemporaryDirectory(dir=session) as tmp:
+        temp = Path(tmp)
+        design_path, baseline, trace, alternative, snapshot = web_design.select(args, temp, session)
+        design = _web_rgb(design_path)
+        lookup = web_figma.measurement_source(baseline, args.mode, args.target_width) if baseline else None
+        specs = web_measure.load_measurements(args.measurements, design.size, lookup)
+        inputs = session / "inputs"
+        inputs.mkdir(exist_ok=True)
+        design_original = (baseline.local_reference if baseline
+                           else f"inputs/design-original{design_path.suffix.lower()}")
+        if not baseline:
+            shutil.copy2(design_path, session / design_original)
+        figma_record, asset_scope = web_design.save(
+            session, trace, scope_name, design_original, baseline, alternative, snapshot,
+        )
+        png = temp / "capture.png"
+        capture = web_measure.capture_web(args, viewport, specs, png)
+        actual = _web_rgb(png)
+        factor = web_measure.screenshot_scale(capture, actual.size)
+        component = _component_region(capture, args.component_selector, factor, actual.size) if args.component_selector else None
+        width = (args.target_width or viewport[0] * 2) if component else design.width
+        device, normalization = normalize_device(
+            actual, args.mode, width if args.mode == "rem" else args.target_width, factor, False,
+        )
+        full_normalized_size = device.size
+        ratio = device.width / actual.width, device.height / actual.height
+        reference_region = web_measure.scaled_bbox(component, ratio, device.size) if component else [0, 0, *device.size]
+        crop_x, crop_y, crop_w, crop_h = reference_region
+        if component:
+            device = device.crop((crop_x, crop_y, crop_x + crop_w, crop_y + crop_h))
+        shutil.copy2(png, session / web_measure.DEVICE_ORIGINAL)
+        if args.measurements:
+            shutil.copy2(args.measurements, inputs / "measurements.json")
+
+    design.save(session / "design-prepared.png")
+    device.save(session / "device-prepared.png")
+    overlay = save_overlay_previews(session, design, device)
+    _side_by_side(design, device).save(session / "side-by-side.png")
+    pairing = web_measure.paired_regions(design.size, device.size)
+    width, height = pairing["compared_bbox"][2:]
+    shared = (0, 0, width, height)
+    _, heat, pixels = difference_candidates(design.crop(shared), device.crop(shared))
+    heat.save(session / "difference-candidates.png")
+    device_name = args.device_name or "待填写"
+    original_factors = (1 / ratio[0], 1 / ratio[1])
+    for candidate in pixels:
+        box = list(candidate["bbox"].values())
+        raw_box = web_measure.scaled_bbox([box[0] + crop_x, box[1] + crop_y, *box[2:]],
+                                          original_factors, actual.size)
+        candidate.update(
+            device=device_name,
+            design_evidence={"image": "design-prepared.png", "bbox": box},
+            actual_evidence={"image": web_measure.DEVICE_ORIGINAL, "bbox": raw_box},
+        )
+    checks, numeric = web_measure.measure_candidates(
+        specs, capture, actual.size, factor, full_normalized_size, "design-prepared.png", device_name,
+    )
+    if component:
+        for candidate in numeric:
+            candidate["bbox"]["x"] -= crop_x
+            candidate["bbox"]["y"] -= crop_y
+    capture["requested_state"] = scope_name
+    capture["ready_selector"] = args.ready
+    capture["screenshot_pixels_per_css_pixel"] = factor
+    if component:
+        capture.update(component_selector=args.component_selector, component_bbox=component,
+                       normalized_page_width=full_normalized_size[0])
+    review = {
+        "schema_version": 1, "page": capture["requested_state"], "device": device_name,
+        "mode": args.mode.upper(), "review_status": PENDING_ELEMENT_REVIEW,
+        "coordinate_unit": "处理后设备截图 @2x 像素坐标",
+        "design": {"original": design_original, "source_name": design_path.name, "prepared": "design-prepared.png",
+                   "source_size": list(design.size), "size": list(design.size),
+                   "reference_region": web_measure.as_box((0, 0, *design.size))},
+        "device_image": {"original": web_measure.DEVICE_ORIGINAL, "source_name": "device-original.png",
+                         "prepared": "device-prepared.png", "size": list(device.size)},
+        "normalization": normalization, "overlay": overlay, "web_capture": capture,
+        "automatic_pixel_comparison": True, "pixel_comparison_region": pairing,
+        "comparison_note": "左上对齐扫描共享范围。未配对边缘、未测项目和所有候选仍需核验。",
+        "web_measurements": checks, "findings": pixels + numeric, "asset_review": {"scopes": [asset_scope]},
+    }
+    if figma_record:
+        review["design_baseline"] = figma_record
+    if asset_scope["source_status"] == "unavailable":
+        review["unverified"] = [f"{scope_name}：{asset_scope['reason']}"]
+    web_review.initialize(review, session)
+    (session / "review.json").write_text(json.dumps(review, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return review
 
 
 def crop_annotated(image: Image.Image, bbox: dict[str, Any] | None, issue_id: str, destination: Path) -> None:
@@ -454,34 +612,57 @@ def crop_annotated(image: Image.Image, bbox: dict[str, Any] | None, issue_id: st
     crop.save(destination, quality=92)
 
 
-def _previous_fields(path: Path | None) -> dict[str, dict[str, Any]]:
+def _candidate_crop(session, index, issue_id):
+    key = hashlib.sha1(issue_id.encode("utf-8")).hexdigest()[:8]
+    return session / "evidence" / "crops" / f"{index:03d}-{key}.jpg"
+
+
+def _previous_fields(path: Path | None, *, output=False) -> dict[str, dict[str, Any]]:
     if path is None or not path.exists():
         return {}
-    workbook = load_workbook(path, data_only=True)
-    if "验收记录" not in workbook.sheetnames:
-        return {}
-    sheet = workbook["验收记录"]
-    saved: dict[str, dict[str, Any]] = {}
-    for row in range(2, sheet.max_row + 1):
-        issue_id = sheet.cell(row, 7).value
-        if issue_id:
-            saved[str(issue_id)] = {
-                "description": sheet.cell(row, 3).value,
-                "priority": sheet.cell(row, 4).value,
-                "status": sheet.cell(row, 5).value,
-                "remarks": sheet.cell(row, 6).value,
-            }
-    return saved
+    try:
+        workbook = load_workbook(path, data_only=True, read_only=True)
+    except (BadZipFile, InvalidFileException) as error:
+        raise ValueError(f"无法读取核查工作簿：{path}") from error
+    try:
+        if output and ("验收问题" in workbook.sheetnames or "验收记录" not in workbook.sheetnames):
+            raise ValueError(f"内部核查表不会覆盖其他工作簿：{path}")
+        if "验收记录" not in workbook.sheetnames:
+            return {}
+        saved: dict[str, dict[str, Any]] = {}
+        for _, _, description, priority, status, remarks, issue_id in workbook["验收记录"].iter_rows(
+            min_row=2, max_col=7, values_only=True,
+        ):
+            if issue_id:
+                saved[str(issue_id)] = dict(description=description, priority=priority, status=status, remarks=remarks)
+        return saved
+    finally:
+        workbook.close()
+
+
+def _internal_output(path):
+    if FINAL_FILENAME in (path.name, path.resolve().name):
+        raise ValueError(f"内部核查表不能使用正式表文件名。请运行 export 生成 {FINAL_FILENAME}。")
+    if path.suffix.lower() != ".xlsx":
+        raise ValueError("内部核查表输出文件扩展名须为 .xlsx。")
+    return _previous_fields(path, output=True)
+
+
+def _page_report_fields(session):
+    current = session / INTERNAL_DIR / INTERNAL_REPORT
+    return _previous_fields(current if current.exists() else session / "report.xlsx")
 
 
 def generate_report(session: Path, review: dict[str, Any], previous_report: str | None = None) -> Path:
     device_path = session / review["device_image"]["prepared"]
     device_image = open_rgb(device_path)
-    existing = session / "report.xlsx"
-    state_source = Path(previous_report) if previous_report else (existing if existing.exists() else None)
-    saved = _previous_fields(state_source)
+    destination = session / INTERNAL_DIR / INTERNAL_REPORT
+    saved = _internal_output(destination)
+    if previous_report:
+        saved = _previous_fields(Path(previous_report))
+    elif not destination.exists():
+        saved = _page_report_fields(session)
     findings = review.get("findings", [])
-    crops_dir = session / "evidence" / "crops"
 
     workbook = Workbook()
     sheet = workbook.active
@@ -489,7 +670,7 @@ def generate_report(session: Path, review: dict[str, Any], previous_report: str 
     sheet.append(VISIBLE_HEADERS + ["问题ID"])
     for index, finding in enumerate(findings, 1):
         issue_id = str(finding.get("id") or f"M-{index:03d}")
-        crop_path = crops_dir / f"{index:03d}-{hashlib.sha1(issue_id.encode('utf-8')).hexdigest()[:8]}.jpg"
+        crop_path = _candidate_crop(session, index, issue_id)
         bbox = finding.get("bbox") or finding.get("device_bbox")
         crop_annotated(device_image, bbox, issue_id, crop_path)
         values = {
@@ -544,7 +725,7 @@ def generate_report(session: Path, review: dict[str, Any], previous_report: str 
     detail.append(detail_headers)
     for index, finding in enumerate(findings, 1):
         issue_id = str(finding.get("id") or f"M-{index:03d}")
-        crop_path = crops_dir / f"{index:03d}-{hashlib.sha1(issue_id.encode('utf-8')).hexdigest()[:8]}.jpg"
+        crop_path = _candidate_crop(session, index, issue_id)
         detail.append([
             issue_id,
             finding.get("category") or "",
@@ -555,7 +736,7 @@ def generate_report(session: Path, review: dict[str, Any], previous_report: str 
             finding.get("actual") or "",
             finding.get("measurement") or "",
             finding.get("recommendation") or "",
-            str(crop_path.relative_to(session)),
+            Path(os.path.relpath(crop_path, destination.parent)).as_posix(),
         ])
     for cell in detail[1]:
         cell.fill = header_fill
@@ -598,8 +779,8 @@ def generate_report(session: Path, review: dict[str, Any], previous_report: str 
         for cell in row:
             cell.alignment = Alignment(vertical="top", wrap_text=True)
 
-    destination = session / "report.xlsx"
-    with tempfile.NamedTemporaryFile(prefix="report-", suffix=".xlsx", dir=session, delete=False) as temp:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(prefix="report-", suffix=".xlsx", dir=destination.parent, delete=False) as temp:
         temporary_path = Path(temp.name)
     try:
         workbook.save(temporary_path)
@@ -617,11 +798,11 @@ def generate_batch_report(batch_root: Path, destination: Path | None = None) -> 
     review_paths = sorted(batch_root.rglob("review.json"))
     if not review_paths:
         raise ValueError(f"批次目录中没有 review.json：{batch_root}")
-    destination = destination or batch_root / "问题验收汇总.xlsx"
-    if destination.name == FINAL_FILENAME:
-        raise ValueError(f"批次汇总供内部核查。请运行 export 生成正式的 {FINAL_FILENAME}。")
+    destination = destination or batch_root / INTERNAL_DIR / INTERNAL_BATCH_REPORT
+    previous = _internal_output(destination)
+    if not destination.exists() and destination == batch_root / INTERNAL_DIR / INTERNAL_BATCH_REPORT:
+        previous = _previous_fields(batch_root / "问题验收汇总.xlsx")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    previous = _previous_fields(destination)
     progress_path = batch_root / "配对与进度.md"
     progress_sources: dict[int, tuple[str, str, str, str]] = {}
     if progress_path.is_file():
@@ -684,21 +865,20 @@ def generate_batch_report(batch_root: Path, destination: Path | None = None) -> 
             "",
         ])
         if preview.is_file():
-            coverage.cell(coverage.max_row, 8).hyperlink = preview.relative_to(batch_root).as_posix()
+            coverage.cell(coverage.max_row, 8).hyperlink = Path(os.path.relpath(preview, destination.parent)).as_posix()
         if overlay_preview.is_file():
-            coverage.cell(coverage.max_row, 9).hyperlink = overlay_preview.relative_to(batch_root).as_posix()
+            coverage.cell(coverage.max_row, 9).hyperlink = Path(os.path.relpath(overlay_preview, destination.parent)).as_posix()
         if not findings:
             continue
         device_image = open_rgb(session / review["device_image"]["prepared"])
-        session_fields = _previous_fields(session / "report.xlsx")
-        crops_dir = session / "evidence" / "crops"
+        session_fields = _page_report_fields(session)
         for index, finding in enumerate(findings, 1):
             issue_id = str(finding.get("id") or f"M-{index:03d}")
             shared_issue_id = str(finding.get("shared_issue_id") or "").strip()
             display_id = shared_issue_id or issue_id
             local_record_key = f"{session_key}::{issue_id}"
             record_key = f"shared::{shared_issue_id}" if shared_issue_id else local_record_key
-            crop_path = crops_dir / f"{index:03d}-{hashlib.sha1(issue_id.encode('utf-8')).hexdigest()[:8]}.jpg"
+            crop_path = _candidate_crop(session, index, issue_id)
             crop_annotated(device_image, finding.get("bbox") or finding.get("device_bbox"), display_id, crop_path)
 
             page_group = finding.get("page_group") or display_id.split("-", 1)[0]
@@ -764,7 +944,7 @@ def generate_batch_report(batch_root: Path, destination: Path | None = None) -> 
                 finding.get("measurement") or "",
                 finding.get("recommendation") or "",
                 ", ".join(str(bbox.get(key, "")) for key in ("x", "y", "width", "height")),
-                crop_path.relative_to(batch_root).as_posix(),
+                Path(os.path.relpath(crop_path, destination.parent)).as_posix(),
                 session_key,
             ])
 
@@ -881,29 +1061,115 @@ def _embed_export_image(sheet, cell: str, base: Path, source: str, max_width: in
     return embedded.height
 
 
+def _web_issue_image(sheet, cell, issue_id, pairs, scale):
+    # Use one representative instance in the workbook and retain all in review.json.
+    (design_path, design_box), (actual_path, actual_box) = pairs[0]
+    def crop(path, box):
+        x, y, w, h = box
+        return _web_rgb(path).crop((x, y, x + w, y + h))
+    design, actual = crop(design_path, design_box), crop(actual_path, actual_box)
+    actual = actual.resize(tuple(max(1, round(n * scale)) for n in actual.size), Image.Resampling.LANCZOS)
+    ratio = min(1, 420 / max(design.width, actual.width), 460 / max(design.height, actual.height))
+    if ratio < 1:
+        design, actual = (pic.resize(tuple(max(1, round(n * ratio)) for n in pic.size), Image.Resampling.LANCZOS)
+                          for pic in (design, actual))
+    overlap, _ = _compose_overlay(design, _red_layer(actual), "left", 0)
+    pad, title = 7, 24
+    card = Image.new("RGB", (design.width + actual.width + overlap.width + 6 * pad,
+                             max(design.height, actual.height) + pad * 2 + title), "white")
+    draw = ImageDraw.Draw(card)
+    offset = pad
+    for label, pic, annotation in (("设计稿", design, ""), ("实际页面", actual, issue_id), ("局部叠图", overlap, "")):
+        card.paste(pic, (offset, title + pad))
+        draw.text((offset, 4), label, fill="black", font=annotation_font(13))
+        if annotation:
+            draw.rectangle((offset - 1, title + pad - 1, offset + pic.width, title + pad + pic.height), outline=RED, width=2)
+            draw.text((offset + 2, title + pad + 2), annotation, fill=RED, font=annotation_font(12),
+                      stroke_width=1, stroke_fill="white")
+        offset += pic.width + 2 * pad
+    image = BytesIO()
+    card.save(image, format="PNG")
+    image.seek(0)
+    embedded = SheetImage(image)
+    factor = min(1, 360 / embedded.width)
+    embedded.width = max(1, round(embedded.width * factor))
+    embedded.height = max(1, round(embedded.height * factor))
+    sheet.add_image(embedded, cell)
+    return embedded.height
+
+
+def _report_registry(review_path: Path) -> Path:
+    return review_path.resolve().parent / INTERNAL_DIR / REPORT_REGISTRY
+
+
+def _registered_report(registry: Path) -> tuple[Path, str | None]:
+    if not registry.is_file():
+        raise ValueError(f"找不到正式验收表登记：{registry}。请用 fix-plan 从原表开启复验。")
+    data = json.loads(registry.read_text(encoding="utf-8"))
+    if (not isinstance(data, dict) or not isinstance(data.get("path"), str)
+            or not Path(data["path"]).is_absolute() or "report_id" not in data
+            or (data["report_id"] is not None and not isinstance(data["report_id"], str))):
+        raise ValueError(f"正式验收表登记无效：{registry}。")
+    return Path(data["path"]), data["report_id"]
+
+
+def _write_report_registry(registry: Path, destination: Path, report_id: str | None) -> None:
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        handle = registry.open("xb")
+    except FileExistsError as error:
+        raise ValueError(f"同一批次的正式验收表登记已存在：{registry}。") from error
+    try:
+        with handle:
+            handle.write((json.dumps({"path": str(destination), "report_id": report_id},
+                                     ensure_ascii=False, indent=2) + "\n").encode())
+    except OSError:
+        registry.unlink(missing_ok=True)
+        raise
+
+
+def _validate_registered_report(workbook, report_id: str | None) -> None:
+    if report_id is not None and (
+        REPORT_ID_PROPERTY not in workbook.custom_doc_props.names
+        or workbook.custom_doc_props[REPORT_ID_PROPERTY].value != report_id
+    ):
+        raise ValueError("验收表身份与批次登记不符，请恢复该批次原表。")
+
+
 def export_final_report(review_path: Path, destination: Path | None = None) -> Path:
     """Export the confirmed, deduplicated issues recorded after element review."""
     review = json.loads(review_path.read_text(encoding="utf-8"))
     if not isinstance(review, dict) or not isinstance(review.get("issues"), list):
-        raise ValueError("正式导出需要包含已核实 issues 列表的 JSON。compare 生成的像素候选须先逐项核验。")
-    if review.get("fix") is not None:
+        raise ValueError("正式导出需要包含已核实 issues 列表的 JSON。自动候选须先逐项核验。")
+    if any(key in review for key in ("fix", "next_baseline", "report_registry")):
         raise ValueError("修复复验请用 check-fix 更新原验收表，不另导出修复版。")
+    registry = _report_registry(review_path)
+    canonical = review_path.resolve().with_name(FINAL_FILENAME)
+    if registry.exists():
+        registered_path, _ = _registered_report(registry)
+        raise ValueError(f"同一批次的正式验收表登记已存在：{registered_path}。请沿用原表。")
+    if canonical.exists():
+        raise ValueError(f"批次原验收表已存在：{canonical}。请沿用原表。")
     review_status = review.get("review_status")
     if review_status == PENDING_ELEMENT_REVIEW:
         raise ValueError("逐项验收尚未完成，不能生成正式验收表。")
     if review_status == "部分验收" and not review["issues"]:
         raise ValueError("部分验收且问题列表为空，需完成复核后再导出。")
+    web_figma.validate_export(review, review_path.parent)
     validate_asset_review(review, review_path.parent)
     validate_coverage(review, review_path.parent)
-    validate_candidate_review(review)
-    if any(row.get("status") == "已修复" for row in review["issues"]):
-        validate_fix(review, review_path.parent, complete=False)
-    destination = destination or review_path.with_name(FINAL_FILENAME)
+    validate_candidate_review(review, allow_unverified=bool(review.get("web_review_origin")))
+    web_pairs = web_review.validate_export(review, review_path.parent)
+    destination = (destination or canonical).resolve()
     if destination.suffix.lower() != ".xlsx":
         raise ValueError("输出文件扩展名须为 .xlsx。")
+    if registry.parent in destination.parents:
+        raise ValueError("正式验收表不能放进批次的内部目录。")
     if destination.exists():
-        raise ValueError(f"输出文件 {destination} 已存在，请为本次导出指定新文件。")
+        raise ValueError(f"输出文件 {destination} 已存在，未覆盖已有文件。")
     workbook = Workbook()
+    report_id = str(uuid4())
+    workbook.custom_doc_props.append(StringProperty(name=REPORT_ID_PROPERTY, value=report_id))
     sheet = workbook.active
     sheet.title = "验收问题"
     sheet.append(FINAL_HEADERS)
@@ -911,9 +1177,10 @@ def export_final_report(review_path: Path, destination: Path | None = None) -> P
     for row, issue in enumerate(review["issues"], 2):
         if not isinstance(issue, dict):
             raise ValueError(f"第 {row - 1} 项须为问题对象。")
-        if issue.get("kind") == "像素差异候选" or issue.get("status") == "待确认":
+        if issue.get("kind") in ("像素差异候选", "网页测量候选") or issue.get("status") == "待确认":
             raise ValueError(f"第 {row - 1} 项尚待确认，请先完成核验。")
-        for field in ("id", "device", "description", "priority", "evidence"):
+        fields = ("id", "device", "description", "priority") + (("evidence",) if web_pairs is None else ())
+        for field in fields:
             if not isinstance(issue.get(field), str) or not issue[field].strip():
                 raise ValueError(f"第 {row - 1} 项缺少 {field}。")
         issue_id = issue["id"].strip()
@@ -927,12 +1194,18 @@ def export_final_report(review_path: Path, destination: Path | None = None) -> P
         status = issue.get("status") or "待修复"
         if status not in STATUSES[1:]:
             raise ValueError(f"问题 {issue_id} 的验收状态无法识别。")
+        if status == "已修复":
+            raise ValueError(f"首次出表不能将问题 {issue_id} 标为「已修复」，请用 check-fix 复验。")
         note_image = issue.get("spacing_evidence")
         if note_image and (issue.get("category") != "间距" or not isinstance(note_image, str)):
             raise ValueError(f"问题 {issue_id} 的备注仅接受间距问题的 Figma 研发模式截图路径。")
         sheet.append([issue["device"], None, f"{issue_id} {issue['description']}", issue["priority"], status, None])
         sheet.cell(row, 1).data_type = "s"
-        image_height = _embed_export_image(sheet, f"B{row}", review_path.parent, issue["evidence"], 360)
+        if web_pairs is None:
+            image_height = _embed_export_image(sheet, f"B{row}", review_path.parent, issue["evidence"], 360)
+        else:
+            image_height = _web_issue_image(sheet, f"B{row}", issue_id, web_pairs[issue_id],
+                                            review["normalization"]["scale"])
         if note_image:
             image_height = max(image_height, _embed_export_image(sheet, f"F{row}", review_path.parent, note_image, 260))
         sheet.row_dimensions[row].height = max(64, (image_height + 8) * 0.75)
@@ -952,18 +1225,22 @@ def export_final_report(review_path: Path, destination: Path | None = None) -> P
         workbook.save(buffer)
         buffer.seek(0)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        with destination.open("xb") as handle:
-            try:
+        _write_report_registry(registry, destination, report_id)
+        created = False
+        try:
+            with destination.open("xb") as handle:
+                created = True
                 shutil.copyfileobj(buffer, handle)
-            except OSError:
-                handle.close()
-                destination.unlink()
-                raise
+        except OSError:
+            if created:
+                destination.unlink(missing_ok=True)
+            registry.unlink(missing_ok=True)
+            raise
     return destination
 
 
 def _absolute_review_paths(value, base: Path):
-    path_fields = {"image", "snapshot", "evidence", "spacing_evidence", "design_asset", "used_asset"}
+    path_fields = {"image", "snapshot", "evidence", "spacing_evidence", "design_asset", "used_asset", "manifest"}
     if isinstance(value, dict):
         return {
             key: str((base / item).resolve()) if key in path_fields and isinstance(item, str)
@@ -979,39 +1256,75 @@ def prepare_fix_review(report_path: Path, baseline_path: Path, destination: Path
     """Create all repair tasks with immutable input snapshots in the internal work directory."""
     if destination.suffix.lower() != ".json":
         raise ValueError("内部修复记录输出须为 .json 文件。")
+    report_path = report_path.resolve()
+    baseline = load_fix_baseline(baseline_path)
+    if "report_registry" in baseline:
+        registry = Path(baseline["report_registry"])
+        registered_path, report_id = _registered_report(registry)
+        adopt_legacy = False
+    else:
+        registry = _report_registry(baseline_path)
+        adopt_legacy = not registry.exists()
+        if adopt_legacy:
+            registered_path, report_id = baseline_path.resolve().with_name(FINAL_FILENAME), None
+        else:
+            registered_path, report_id = _registered_report(registry)
+    if report_path != registered_path:
+        raise ValueError(f"复验只能使用该批次登记的原表：{registered_path}。")
+    if not report_path.is_file():
+        raise ValueError(f"原验收表缺失：{report_path}。请恢复原路径中的正式表。")
+    report_bytes = report_path.read_bytes()
+    # Validate the shape before opening the workbook to check its identity.
     plan = build_fix_plan(report_path, baseline_path)
-    baseline = _absolute_review_paths(load_fix_baseline(baseline_path), baseline_path.parent)
-    report_copy = destination.with_name(f"{destination.stem}-baseline.xlsx")
-    baseline_copy = destination.with_name(f"{destination.stem}-baseline.json")
-    if any(path.exists() for path in (destination, report_copy, baseline_copy)):
+    workbook = load_workbook(BytesIO(report_bytes), read_only=True)
+    try:
+        _validate_registered_report(workbook, report_id)
+        if adopt_legacy and REPORT_ID_PROPERTY in workbook.custom_doc_props.names:
+            raise ValueError("原表的批次登记缺失，请恢复原登记文件。")
+    finally:
+        workbook.close()
+    if report_path.read_bytes() != report_bytes:
+        raise ValueError("验收表在建立复验清单时发生变化，请重新执行 fix-plan。")
+    baseline = _absolute_review_paths(baseline, baseline_path.parent)
+    baseline["report_registry"] = str(registry)
+    internal = destination.parent / INTERNAL_DIR
+    report_copy = internal / f"{destination.stem}-baseline.xlsx"
+    baseline_copy = internal / f"{destination.stem}-baseline.json"
+    old_backups = (destination.with_name(report_copy.name), destination.with_name(baseline_copy.name))
+    if any(path.exists() for path in (destination, report_copy, baseline_copy, *old_backups)):
         raise ValueError("修复工作目录已有记录，请沿用原记录或为新一轮指定新目录。")
-    baseline_rows = {}
     default_scope = baseline["asset_review"]["scopes"][0]["scope"] if len(baseline["asset_review"]["scopes"]) == 1 else None
     for row in baseline["coverage"]:
         row.setdefault("scope", default_scope)
-        ids = row.get("issue_ids", [row["issue_id"]] if row.get("issue_id") else [])
-        for issue_id in ids:
-            baseline_rows[(issue_id, row["scope"], row["node_id"])] = row
-    checks = []
-    for issue_id, _, scope, node in plan:
-        row = baseline_rows[(issue_id, scope, node)]
-        checks.append({"issue_id": issue_id, "scope": scope, "node_id": node,
-                       "result": "未复验", "note": "尚未复验", "design": row.get("design")})
+    requirements = locked_fix_checks(baseline, plan, baseline_path.parent)
+    baseline["locked_fix_checks"] = requirements
+    checks = [dict(row, result="未复验", note="尚未复验") for row in requirements]
+    version = hashlib.sha256(report_bytes).hexdigest()
+    plan_id = uuid4().hex
+    lock_path = registry.parent / f"fix-plan-{plan_id}.json"
     draft = {"review_status": "部分验收", "issues": [], "coverage": [], "findings": [],
              "asset_review": baseline["asset_review"],
-             "fix": {"report": str(report_path.resolve()),
-                     "report_version": hashlib.sha256(report_path.read_bytes()).hexdigest(),
+             "fix": {"report": str(report_path), "report_version": version,
+                     "plan_id": plan_id,
                      "baseline_report": str(report_copy.resolve()),
+                     "baseline_report_sha256": version,
                      "baseline_review": str(baseline_copy.resolve()),
                      "checks": checks,
-                     "regressions": [{"scope": scope, "region": "相邻区域与共用组件",
+                     "regressions": [{"scope": scope, "region": REGRESSION_REGION,
                                       "result": "未复验", "note": "尚未复验"}
                                      for scope in sorted({item[2] for item in plan})]}}
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    baseline_bytes = (json.dumps(baseline, ensure_ascii=False, indent=2) + "\n").encode()
+    draft["fix"]["baseline_review_sha256"] = hashlib.sha256(baseline_bytes).hexdigest()
+    lock_record = {key: draft["fix"][key] for key in
+                   ("report", "baseline_report", "baseline_report_sha256", "baseline_review", "baseline_review_sha256")}
+    if adopt_legacy:
+        _write_report_registry(registry, report_path, None)
+    internal.mkdir(parents=True, exist_ok=True)
     created = []
     try:
-        for path, data in ((report_copy, report_path.read_bytes()),
-                           (baseline_copy, (json.dumps(baseline, ensure_ascii=False, indent=2) + "\n").encode()),
+        for path, data in ((report_copy, report_bytes),
+                           (baseline_copy, baseline_bytes),
+                           (lock_path, (json.dumps(lock_record, ensure_ascii=False, indent=2) + "\n").encode()),
                            (destination, (json.dumps(draft, ensure_ascii=False, indent=2) + "\n").encode())):
             with path.open("xb") as handle:
                 created.append(path)
@@ -1020,7 +1333,7 @@ def prepare_fix_review(report_path: Path, baseline_path: Path, destination: Path
         for path in created:
             path.unlink(missing_ok=True)
         raise
-    return len(plan)
+    return len(checks)
 
 
 def _next_fix_baseline(review, review_path, sheet):
@@ -1028,7 +1341,12 @@ def _next_fix_baseline(review, review_path, sheet):
     baseline = _absolute_review_paths(load_fix_baseline(baseline_path), baseline_path.parent)
     current = _absolute_review_paths(review, review_path.parent)
     catalog = {issue["id"]: issue for issue in baseline["issues"]}
-    catalog.update({issue["id"]: issue for issue in current["issues"]})
+    for issue in current["issues"]:
+        old = catalog.get(issue["id"], {})
+        updated = {**old, **issue}
+        if old.get("repair_criteria"):
+            updated["repair_criteria"] = old["repair_criteria"]
+        catalog[issue["id"]] = updated
     for device, _, description, priority, status, _ in sheet.iter_rows(min_row=2, max_col=6, values_only=True):
         if description is None and status is None:
             continue
@@ -1040,14 +1358,10 @@ def _next_fix_baseline(review, review_path, sheet):
         if row.get("result") == "差异":
             for issue_id in _linked_issue_ids(row, "修前差异"):
                 instances[(issue_id, row["scope"], row["node_id"])] = row
-    for check in current["fix"]["checks"]:
-        key = (check["issue_id"], check["scope"], check["node_id"])
-        if check.get("result") != "未复验" and key in instances:
-            instances[key] = dict(instances[key], design=check["design"], actual=check["after"])
     for row in current.get("coverage", []):
         if row.get("result") == "差异":
             for issue_id in _linked_issue_ids(row, "修后差异"):
-                instances[(issue_id, row["scope"], row["node_id"])] = row
+                instances.setdefault((issue_id, row["scope"], row["node_id"]), row)
     for row in current["fix"]["regressions"]:
         if row.get("result") == "新增或加重" and not any(
             key[0] == row["issue_id"] and key[1] == row["scope"] for key in instances
@@ -1064,34 +1378,133 @@ def _next_fix_baseline(review, review_path, sheet):
                              "actual": row.get("actual"), "note": row.get("note", "保留待修问题")})
     scopes = {row["scope"]: row for row in baseline["asset_review"]["scopes"]}
     scopes.update({row["scope"]: row for row in current.get("asset_review", {}).get("scopes", [])})
-    return {"issues": list(catalog.values()), "coverage": coverage,
-            "asset_review": {"scopes": list(scopes.values())}}
+    next_baseline = {"issues": list(catalog.values()), "coverage": coverage,
+                     "asset_review": {"scopes": list(scopes.values())},
+                     "report_registry": baseline["report_registry"]}
+    if baseline.get("web_review_origin"):
+        next_baseline["web_review_origin"] = current.get("web_review_origin") or baseline["web_review_origin"]
+        tracked = baseline.get("web_tracked_measurements", web_review.tracked_measurements(baseline))
+        for issue_id, measures in web_review.tracked_measurements(current).items():
+            tracked[issue_id] = tracked.get(issue_id, []) + [key for key in measures if key not in tracked.get(issue_id, [])]
+        next_baseline["web_tracked_measurements"] = {key: value for key, value in tracked.items()
+                                                   if catalog.get(key, {}).get("status") in OPEN_STATUSES}
+    return next_baseline
 
 
 def sync_fix_report(review_path: Path) -> tuple[Path, int, int, int]:
     """Apply verified repair statuses and new issues to the original acceptance workbook."""
-    review = json.loads(review_path.read_text(encoding="utf-8"))
+    review_bytes = review_path.read_bytes()
+    review = json.loads(review_bytes)
     if not isinstance(review, dict):
         raise ValueError("修后 review.json 须为对象。")
-    validate_candidate_review(review)
+    validate_candidate_review(review, allow_unverified=bool(review.get("web_review_origin")))
     fix = review.get("fix")
-    if not isinstance(fix, dict) or not isinstance(fix.get("baseline_report"), str):
-        raise ValueError("修复复验记录须引用原验收问题.xlsx。")
-    report_path = (review_path.parent / fix.get("report", fix["baseline_report"])).resolve()
+    fields = ("report", "report_version", "baseline_report", "baseline_report_sha256",
+              "baseline_review", "baseline_review_sha256", "plan_id")
+    if not isinstance(fix, dict) or any(not isinstance(fix.get(field), str) or not fix[field] for field in fields):
+        raise ValueError("修复复验记录缺少原表绑定或基线校验信息，请使用 fix-plan 从原表开启复验。")
+    baseline_path = review_path.parent / fix["baseline_review"]
+    if web_review.digest(baseline_path) != fix["baseline_review_sha256"]:
+        raise ValueError("修前问题记录已变化，请用 fix-plan 重新生成复验清单。")
+    baseline = load_fix_baseline(baseline_path)
+    registry = Path(baseline["report_registry"])
+    if not re.fullmatch(r"[0-9a-f]{32}", fix["plan_id"]):
+        raise ValueError("复验清单编号无效，请使用 fix-plan 重新生成。")
+    report_path, report_id = _registered_report(registry)
+    if report_path != (review_path.parent / fix["report"]).resolve():
+        raise ValueError(f"复验只能写回该批次登记的原表：{report_path}。")
+    if not report_path.is_file():
+        raise ValueError(f"原验收表缺失：{report_path}。复验不会写入备份。")
+    backup = review_path.parent / fix["baseline_report"]
+    lock_path = registry.parent / f"fix-plan-{fix['plan_id']}.json"
+    if not lock_path.is_file():
+        raise ValueError("缺少修前锁定的复验清单，请使用 fix-plan 重新生成。")
+    locked = json.loads(lock_path.read_text(encoding="utf-8"))
+    if locked != {
+        "report": str(report_path),
+        "baseline_report": str(backup.resolve()), "baseline_report_sha256": fix["baseline_report_sha256"],
+        "baseline_review": str(baseline_path.resolve()), "baseline_review_sha256": fix["baseline_review_sha256"],
+    }:
+        raise ValueError("修前复验清单或基线引用已变化，请恢复原始锁定记录。")
+    if backup.resolve() == report_path or (backup.is_file() and backup.samefile(report_path)):
+        raise ValueError("原验收表与基线备份必须是不同的文件。")
+    if web_review.digest(backup) != fix["baseline_report_sha256"]:
+        raise ValueError("修前验收表备份已变化，请用 fix-plan 重新生成复验清单。")
+    with _fix_write_lock(registry):
+        return _sync_registered_fix(review_path, review, review_bytes, report_path, report_id, baseline, baseline_path)
+
+
+@contextmanager
+def _fix_write_lock(registry):
+    lock = registry.with_suffix(".lock")
+    try:
+        lock.open("xb").close()
+    except FileExistsError as error:
+        raise ValueError(f"同一验收表正在复验写入，请稍后重试：{lock}。") from error
+    try:
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+@contextmanager
+def _staged_file(target):
+    with tempfile.NamedTemporaryFile(prefix=f".{target.stem}-", suffix=target.suffix,
+                                     dir=target.parent, delete=False) as temporary:
+        path = Path(temporary.name)
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _publish_fix(workbook, report_path, report_bytes, review_path, review, review_bytes, statuses, changed):
+    with _staged_file(report_path) as staged_report, _staged_file(review_path) as staged_review:
+        if changed:
+            workbook.save(staged_report)
+            if _read_original_issues(staged_report) != statuses:
+                raise ValueError("暂存工作簿中的问题 ID 或状态不符，未覆盖原表。")
+        updated_bytes = staged_report.read_bytes() if changed else report_bytes
+        review["fix"]["report_version"] = hashlib.sha256(updated_bytes).hexdigest()
+        staged_review.write_text(json.dumps(review, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if report_path.read_bytes() != report_bytes or review_path.read_bytes() != review_bytes:
+            raise ValueError("原表或复验记录在核验期间已变化，未覆盖其他修改。")
+        if changed:
+            staged_report.replace(report_path)
+        try:
+            if _read_original_issues(report_path) != statuses or report_path.read_bytes() != updated_bytes:
+                raise ValueError("写回后的原表回读校验失败，无法确认已更新。")
+            if review_path.read_bytes() != review_bytes:
+                raise ValueError("复验记录在写回期间已被其他操作修改。")
+            staged_review.replace(review_path)
+        except (OSError, ValueError):
+            if changed and report_path.is_file() and report_path.read_bytes() == updated_bytes:
+                with _staged_file(report_path) as rollback:
+                    rollback.write_bytes(report_bytes)
+                    rollback.replace(report_path)
+            raise
+
+
+def _sync_registered_fix(review_path, review, review_bytes, report_path, report_id, baseline, baseline_path):
+    fix = review["fix"]
     report_bytes = report_path.read_bytes()
-    if fix.get("report_version") and fix["report_version"] != hashlib.sha256(report_bytes).hexdigest():
+    if fix["report_version"] != hashlib.sha256(report_bytes).hexdigest():
         raise ValueError("验收表已被其他轮次或编辑更新，请用 fix-plan 按当前文档开启下一轮，未覆盖原表。")
     partial = review.get("review_status") == "部分验收"
     _, _, _, completed = validate_fix(
         review, review_path.parent, complete=not partial
     )
+    original_statuses = _read_original_issues(review_path.parent / fix["baseline_report"])
+    ledger = web_review.validate_repair(review, review_path.parent, baseline, baseline_path.parent)
+    repair_pairs = web_review.checked_pairs(review, review_path.parent, ledger) if ledger is not None else None
 
-    workbook = load_workbook(report_path)
+    workbook = load_workbook(BytesIO(report_bytes))
     try:
+        _validate_registered_report(workbook, report_id)
         if workbook.sheetnames != ["验收问题"]:
             raise ValueError("原验收表必须只有「验收问题」工作表。")
         sheet = workbook.active
-        if [sheet.cell(1, column).value for column in range(1, 7)] != FINAL_HEADERS:
+        if sheet.max_column != len(FINAL_HEADERS) or [cell.value for cell in sheet[1]] != FINAL_HEADERS:
             raise ValueError("原验收表表头与正式六列不一致。")
         rows = {}
         for row_number in range(2, sheet.max_row + 1):
@@ -1121,7 +1534,9 @@ def sync_fix_report(review_path: Path) -> tuple[Path, int, int, int]:
                     linked_new.add(row["issue_id"])
 
         new_issues = []
-        reopened = set()
+        reopened = {issue_id for issue_id, status in original_statuses.items()
+                    if status in OPEN_STATUSES and issue_id not in completed and issue_id in rows
+                    and sheet.cell(rows[issue_id], 5).value == "已修复"}
         for issue in issues:
             issue_id = issue.get("id")
             if not isinstance(issue_id, str) or not issue_id.strip():
@@ -1135,7 +1550,8 @@ def sync_fix_report(review_path: Path) -> tuple[Path, int, int, int]:
                 continue
             if issue_id not in linked_new:
                 raise ValueError(f"新增问题 {issue_id} 未关联差异覆盖项或回归记录。")
-            for field in ("device", "description", "priority", "evidence"):
+            fields = ("device", "description", "priority") + (("evidence",) if repair_pairs is None else ())
+            for field in fields:
                 if not isinstance(issue.get(field), str) or not issue[field].strip():
                     raise ValueError(f"新增问题 {issue_id} 缺少 {field}。")
             status = issue.get("status") or "待修复"
@@ -1146,11 +1562,14 @@ def sync_fix_report(review_path: Path) -> tuple[Path, int, int, int]:
                 raise ValueError(f"新增问题 {issue_id} 只有间距问题可以附备注截图路径。")
             new_issues.append(dict(issue, id=issue_id))
 
+        closed_ids = []
         for issue_id in completed:
             if issue_id not in reopened and issue_id in rows and sheet.cell(rows[issue_id], 5).value in OPEN_STATUSES:
                 sheet.cell(rows[issue_id], 5, "已修复")
+                closed_ids.append(issue_id)
         for issue_id in reopened:
-            sheet.cell(rows[issue_id], 5, "待修复")
+            previous = original_statuses.get(issue_id)
+            sheet.cell(rows[issue_id], 5, previous if previous in OPEN_STATUSES else "待修复")
 
         for issue in new_issues:
             row_number = sheet.max_row + 1
@@ -1158,9 +1577,19 @@ def sync_fix_report(review_path: Path) -> tuple[Path, int, int, int]:
                 issue["device"], None, f"{issue['id']} {issue['description']}",
                 issue["priority"], issue.get("status") or "待修复", None,
             ])
-            image_height = _embed_export_image(
-                sheet, f"B{row_number}", review_path.parent, issue["evidence"], 360
-            )
+            if repair_pairs is None:
+                image_height = _embed_export_image(
+                    sheet, f"B{row_number}", review_path.parent, issue["evidence"], 360
+                )
+            else:
+                if issue["id"] not in repair_pairs:
+                    for regression in fix["regressions"]:
+                        if regression.get("issue_id") == issue["id"]:
+                            repair_pairs[issue["id"]].append(tuple(
+                                evidence.region(regression, field, issue["id"]) for field in ("design", "after")
+                            ))
+                image_height = _web_issue_image(sheet, f"B{row_number}", issue["id"], repair_pairs[issue["id"]],
+                                                review["normalization"]["scale"])
             note_image = issue.get("spacing_evidence")
             if note_image:
                 image_height = max(
@@ -1174,42 +1603,34 @@ def sync_fix_report(review_path: Path) -> tuple[Path, int, int, int]:
 
         sheet.auto_filter.ref = f"A1:F{sheet.max_row}"
         review["next_baseline"] = _next_fix_baseline(review, review_path, sheet)
-        if "report" not in fix:
-            snapshot = review_path.with_name(f"{review_path.stem}-baseline.xlsx")
-            if snapshot.exists():
-                if snapshot.read_bytes() != report_bytes:
-                    raise ValueError("修复基线快照与当前记录冲突，请使用 fix-plan 初始化新一轮。")
+        statuses = {issue_id: sheet.cell(row, 5).value for issue_id, row in rows.items()}
+        pending_ids = sorted(issue_id for issue_id, status in statuses.items() if status in OPEN_STATUSES)
+        submitted = {tuple(row[key] for key in FIX_CHECK_KEY): row for row in fix["checks"]}
+        waiting = []
+        progress = defaultdict(lambda: {"passed": 0, "total": 0})
+        for item in baseline["locked_fix_checks"]:
+            key = tuple(item[field] for field in FIX_CHECK_KEY)
+            result = submitted.get(key, {}).get("result", "未复验")
+            progress[key[0]]["total"] += 1
+            if result == "通过":
+                progress[key[0]]["passed"] += 1
             else:
-                with snapshot.open("xb") as handle:
-                    handle.write(report_bytes)
-            fix["report"] = str(report_path)
-            fix["baseline_report"] = str(snapshot.resolve())
-
-        with tempfile.NamedTemporaryFile(
-            prefix=f".{report_path.stem}.", suffix=".xlsx", dir=report_path.parent, delete=False
-        ) as temporary:
-            temporary_path = Path(temporary.name)
-        try:
-            workbook.save(temporary_path)
-            if report_path.read_bytes() != report_bytes:
-                raise ValueError("验收表在核验期间发生变化，未覆盖其他修改，请重新执行。")
-            fix["report_version"] = hashlib.sha256(temporary_path.read_bytes()).hexdigest()
-            with tempfile.NamedTemporaryFile(
-                prefix=".review-", suffix=".json", dir=review_path.parent, delete=False
-            ) as record:
-                record_path = Path(record.name)
-            try:
-                record_path.write_text(json.dumps(review, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                record_path.replace(review_path)
-            finally:
-                record_path.unlink(missing_ok=True)
-            temporary_path.replace(report_path)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+                waiting.append({**dict(zip(FIX_CHECK_KEY, key)), "result": result})
+        regressions = {(row["scope"], row["region"]): row["result"] for row in fix["regressions"]}
+        for scope in {row["scope"] for row in baseline["locked_fix_checks"]}:
+            regressions.setdefault((scope, REGRESSION_REGION), "未复验")
+        review["fix_outcome"] = {"closed_ids": sorted(closed_ids), "pending_ids": pending_ids,
+                                 "progress": dict(progress),
+                                 "waiting": waiting, "reopened_ids": sorted(reopened),
+                                 "regressions": [{"scope": scope, "region": region, "result": result}
+                                                 for (scope, region), result in sorted(regressions.items())
+                                                 if result != "无新增或加重"],
+                                 "added_ids": [item["id"] for item in new_issues]}
+        _publish_fix(workbook, report_path, report_bytes, review_path, review, review_bytes,
+                     statuses, bool(closed_ids or reopened or new_issues))
     finally:
         workbook.close()
-    pending = sum(row["status"] in OPEN_STATUSES for row in review["next_baseline"]["issues"])
-    return report_path, len(completed), pending, len(new_issues)
+    return report_path, len(closed_ids), len(pending_ids), len(new_issues)
 
 
 def load_review(session: Path) -> dict[str, Any]:
@@ -1236,19 +1657,37 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("--target-width", type=int, help="PX模式下设备自身@2x宽度")
     compare.add_argument("--screenshot-scale", type=float, help="PX输入截图的像素/逻辑像素倍率")
     compare.add_argument("--already-2x", action="store_true", help="明确声明PX截图已是设备自身@2x")
-    compare.add_argument("--previous-report", help="从旧验收表带入相同问题ID的描述、优先级、状态与备注")
+
+    web = commands.add_parser("compare-web", help="采集研发网页并生成待核验的像素与数值候选，暂不出表")
+    web.add_argument("--url", required=True, help="可访问的研发页面链接")
+    web.add_argument("--scope", choices=["page", "component"], default="page",
+                     help="验收范围，默认整页，component 表示指定组件")
+    web.add_argument("--component-selector", help="组件验收使用的唯一 CSS 选择器")
+    web.add_argument("--design", help="同状态的本地 @2x 设计图，可与 Figma 链接同传作为备用")
+    web.add_argument("--figma", help="Figma 画板或组件链接，按验收范围选择设计来源")
+    web.add_argument("--figma-snapshot", type=Path, help="既有 REST 快照目录，用于离线复验同版设计")
+    web.add_argument("--design-evidence", type=Path, help="MCP、Figma 界面或原生导出的设计证据清单 JSON")
+    web.add_argument("--figma-frame-id", help="未在链接指定画板或快照含多画板时使用")
+    web.add_argument("--figma-page-id", help="可选的 Figma 页面 ID，已知时可减少一次 REST 请求")
+    web.add_argument("--figma-version", help="指定 Figma 版本，或核对离线快照版本")
+    web.add_argument("--keychain-service", help="macOS 钥匙串中的 Figma 令牌 service")
+    web.add_argument("--keychain-account", help="macOS 钥匙串中的 Figma 令牌账号")
+    web.add_argument("--viewport", required=True, help="CSS 视口宽x高，例如 375x812")
+    web.add_argument("--mode", required=True, choices=["rem", "px"], help="按项目约定指定实现方式")
+    web.add_argument("--target-width", type=int, help="PX 模式下已核实的设备自身 @2x 宽度")
+    web.add_argument("--out", required=True, type=Path, help="新的验收目录")
+    web.add_argument("--device-name", default="", help="人工确认的设备分类")
+    web.add_argument("--page", default="", help="页面/可见状态标签")
+    web.add_argument("--measurements", type=Path, help="可选 JSON，声明选择器、需测的几何属性与设计值")
+    web.add_argument("--browser", choices=["chrome", "chromium"], default="chrome", help="默认使用系统 Chrome")
+    web.add_argument("--dpr", choices=[1, 2, 3], type=int, default=2, help="用于浏览器采样的 DPR，默认 2")
+    web.add_argument("--ready", help="采集前确认可见的页面就绪 CSS 选择器")
 
     align = commands.add_parser("align", help="调整验收叠图的水平锚点和纵向偏移")
     align.add_argument("--session", required=True, help="compare 创建的验收目录")
     align.add_argument("--alignment", choices=OVERLAY_ALIGNMENTS, help="left、right 或 center；省略时沿用当前值")
     align.add_argument("--offset-y", type=int, help="设备图相对设计稿的纵向偏移，正数下移、负数上移；省略时沿用当前值")
 
-    report = commands.add_parser("report", help="根据 review.json 重建可编辑 Excel")
-    report.add_argument("--session", required=True, help="compare 创建的验收目录")
-    report.add_argument("--previous-report", help="从其他验收表带入相同问题ID的手动字段")
-    batch_report = commands.add_parser("batch-report", help="生成三张工作表的内部批次核查汇总")
-    batch_report.add_argument("--root", required=True, help="包含多个页面验收目录的批次目录")
-    batch_report.add_argument("--out", help="汇总表输出路径；默认写入批次目录/问题验收汇总.xlsx")
     list_assets = commands.add_parser("list-assets", help="从完整 Figma 画布树清点目标画板的切图标记")
     list_assets.add_argument("--snapshot", required=True, type=Path, help="Figma CANVAS 对象 JSON")
     list_assets.add_argument("--frame-id", required=True, help="目标设计画板节点 ID")
@@ -1262,18 +1701,22 @@ def build_parser() -> argparse.ArgumentParser:
     fix_plan.add_argument("--out", required=True, type=Path, help="新一轮内部修复 review.json 路径")
     export = commands.add_parser("export", help="从已核实的问题导出单工作表的正式验收文档")
     export.add_argument("--review", required=True, type=Path, help="含已核实 issues 列表的 JSON")
-    export.add_argument("--out", type=Path, help=f"输出路径，默认写入 JSON 同目录下的 {FINAL_FILENAME}")
+    export.add_argument("--out", type=Path, help=f"仅首次可指定路径，默认写入 JSON 同目录下的 {FINAL_FILENAME}")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("report", "batch-report"):
+        print("此命令只用于内部核查，已移到 internal_review_reports.py。正式表仅由 export 生成。",
+              file=sys.stderr)
+        return 2
     args = parser.parse_args(argv)
     try:
         if args.command == "compare":
             session = prepare_session(args)
             print(f"验收目录：{session}")
-            print(f"本地核查表：{session / 'report.xlsx'}")
             print(f"验收记录：{session / 'review.json'}")
             review = load_review(session)
             if review["automatic_pixel_comparison"]:
@@ -1281,6 +1724,28 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print("两图尺寸不同，已生成三种红色叠图和并排图。")
             print("逐项验收尚未完成。请核对全页并完成 asset_review 切图清点后再交付。")
+        elif args.command == "compare-web":
+            review = prepare_web_session(args)
+            source = json.loads((args.out / web_design.TRACE).read_text(encoding="utf-8"))
+            print(f"本轮设计来源为{web_design.LABELS[source['used']['source']]}。")
+            for attempt in source["attempts"]:
+                if attempt["status"] == "failed":
+                    print(f"{web_design.LABELS[attempt['source']]}读取失败。{attempt['reason']}")
+            if baseline := review.get("design_baseline"):
+                print(f"Figma 设计版本 {baseline['version']}。")
+            tagged = sum(row["matching"] == "tagged" for row in review["coverage"])
+            print(f"待核图层 {len(review['coverage'])} 项（同 ID 定位 {tagged} 项），反向截图区段 {len(review['reverse_review'])} 项。")
+            if review.get("unverified"):
+                print("设计图层清单待补，已记录未验收范围。")
+            checks = review["web_measurements"]
+            unpaired = review["pixel_comparison_region"]
+            numeric = sum(item["status"] == "待确认" for item in checks)
+            print(f"验收记录：{args.out / 'review.json'}")
+            print(f"待确认像素候选 {len(review['findings']) - numeric} 项，数值候选 {numeric} 项，"
+                  f"未测 {sum(item['status'] == '未测' for item in checks)} 项。")
+            if unpaired["design_unpaired"] or unpaired["actual_unpaired"]:
+                print("两图存在未配对边缘，范围见 pixel_comparison_region。")
+            print("请逐项核对候选和未覆盖范围。未生成正式验收表。")
         elif args.command == "align":
             session = Path(args.session)
             review = load_review(session)
@@ -1293,16 +1758,7 @@ def main(argv: list[str] | None = None) -> int:
             (session / "review.json").write_text(
                 json.dumps(review, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
-            generate_report(session, review)
             print(f"叠图已更新：{session / 'overlay.png'}（{alignment} 对齐，纵向偏移 {offset_y}px）")
-        elif args.command == "report":
-            session = Path(args.session)
-            review = load_review(session)
-            destination = generate_report(session, review, args.previous_report)
-            print(f"本地核查表已更新：{destination}")
-        elif args.command == "batch-report":
-            destination = generate_batch_report(Path(args.root), Path(args.out) if args.out else None)
-            print(f"本地核查用批次汇总已生成：{destination}")
         elif args.command == "list-assets":
             page = json.loads(args.snapshot.read_text(encoding="utf-8"))
             marked = find_asset_markers(page, args.frame_id)
@@ -1314,17 +1770,25 @@ def main(argv: list[str] | None = None) -> int:
             print(f"已核对 {scopes} 个范围和 {markers} 个导出或 Slice 标记。")
         elif args.command == "check-fix":
             report, fixed, pending, added = sync_fix_report(args.review)
-            print(f"已更新同一份验收问题表：修复通过 {fixed} 项，仍待处理 {pending} 项，新增 {added} 项。")
+            print(f"已回读原验收问题表，本轮标记已修复 {fixed} 项，仍待处理 {pending} 项，新增 {added} 项。")
             print(f"验收文档：{report}")
+            result = json.loads(args.review.read_text(encoding="utf-8"))
+            for issue in result["fix_outcome"]["pending_ids"]:
+                if counts := result["fix_outcome"]["progress"].get(issue):
+                    print(f"{issue} 逐项复验通过 {counts['passed']}/{counts['total']}。")
+            for row in result["fix_outcome"]["waiting"]:
+                print(" / ".join(row[key] for key in FIX_CHECK_KEY) + f"（{row['result']}）")
+            for row in result["fix_outcome"]["regressions"]:
+                print(f"{row['scope']} / {row['region']}（{row['result']}）")
             if pending:
                 print("修复尚未完成，继续处理未关闭问题。", file=sys.stderr)
                 return 2
+            if result.get("review_status") == "部分验收":
+                print("本轮仍为部分验收。")
+                return 2
         elif args.command == "fix-plan":
-            plan = build_fix_plan(args.report, args.baseline_review)
-            prepare_fix_review(args.report, args.baseline_review, args.out)
-            for issue_id, status, scope, node in plan:
-                print(f"{issue_id}（{status}） | {scope} | {node}")
-            print(f"已为 {len(plan)} 个问题实例生成内部复验记录：{args.out}")
+            count = prepare_fix_review(args.report, args.baseline_review, args.out)
+            print(f"已锁定 {count} 个逐差异复验项：{args.out}")
         else:
             destination = export_final_report(args.review, args.out)
             print(f"正式验收文档已生成：{destination}")
