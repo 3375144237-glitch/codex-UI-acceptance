@@ -185,7 +185,7 @@ def validate_candidate_review(review, *, allow_unverified=False):
             if ids:
                 raise ValueError(f"{context} 未验收时不能关联正式问题 ID。")
         else:
-            raise ValueError(f"{context} 须登记问题或确认无差异。新网页流程可在部分验收时明确标为「未验收」。")
+            raise ValueError(f"{context} 须登记问题或确认无差异。新版网页和设备流程可在部分验收时明确标为「未验收」。")
     return len(findings)
 
 

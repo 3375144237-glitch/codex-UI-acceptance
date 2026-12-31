@@ -6,7 +6,7 @@
 
 ## 输入与输出
 
-- 能直接访问研发页面时，由 Codex 自行采集实际渲染截图并验收。页面访问或目标状态受阻时，补齐受影响范围的必要输入。详细规则见 Skill 的「研发页面直验」。
+- 验研发页面或 HTML 时由 Codex 采集实际渲染。明确指定设备截图时用[设备截图入口](docs/设备截图验收.md)。同时要求两个来源时分别取证，按同一验收标准汇总。
 - 设计图可放 `screenshots/design/`，设备图可放 `screenshots/device/`，也可向命令传入其他本机路径；原图保持不变。
 - 默认交付 `验收问题.xlsx`，内含「验收问题」一张表。输入副本、归一图、叠图、`review.json`、覆盖进度和待确认文案归档在本地 `outputs/design-review/<日期>/<页面-设备>/`。`work/` 存临时分析与草稿。
 - 每轮按节点类型 `SLICE` 识别切片，按非空 `exportSettings` 识别 Export。任一标记都按原设置或原范围整块导出，优先使用 PNG，保留子层和文字。实现交付前运行 `check-assets`，正式出表的 `export` 自动核对。参见[切图核对说明](docs/切图核对.md)。
@@ -83,7 +83,7 @@ REST 批量获取同版页面树、Export/Slice 清单和参考图。MCP 可直�
 
 命令里的 780 是示例，请换成本轮已核实的设备 @2x 宽度。PX 截图不是设备自身 @2x 时，将 `--already-2x` 换为 `--screenshot-scale <已核实的倍率>`。`compare` 用于已有设备截图，每次处理一组已配对图片。长设计稿可用 `--design-y <设计稿@2x纵坐标>`。像素差异和整屏叠图仅作定位线索，结论须按 Skill 逐元素复核。
 
-`compare`、`compare-web` 和 `align` 只保存截图、对比图和核验记录，均不出表。旧 `report` 和 `batch-report` 已退出主流程。确需复用旧核查表或人工字段时，运行 `.venv/bin/python scripts/internal_review_reports.py --help`，生成的核查表固定保存于 `internal/`，不进入交付。
+[设备截图入口](docs/设备截图验收.md)使用 `scripts/device_review.py` 扫描重叠区并保留原图坐标。上面的 `compare` 命令保留旧用法。截图对比、`compare-web` 和 `align` 只准备证据，正式表用 `export`。旧核查表仅供内部使用，详见 `.venv/bin/python scripts/internal_review_reports.py --help`。
 
 网页验收统一用 [`compare-web`](docs/网页差异候选.md)。整页带 Figma 链接时由入口优先读 REST，可同传备用设计图。组件用 MCP 取证；同版复验可用 `--figma-snapshot`。实际来源和失败原因保存在 `inputs/design-source.json`。正式交付继续用 `export`，依据覆盖和证据出一份表。
 

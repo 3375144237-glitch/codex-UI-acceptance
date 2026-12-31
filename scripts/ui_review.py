@@ -1158,7 +1158,14 @@ def export_final_report(review_path: Path, destination: Path | None = None) -> P
     web_figma.validate_export(review, review_path.parent)
     validate_asset_review(review, review_path.parent)
     validate_coverage(review, review_path.parent)
-    validate_candidate_review(review, allow_unverified=bool(review.get("web_review_origin")))
+    device_review = False
+    if "device_review_origin" in review or (review_path.parent / "inputs/device-comparison.json").exists():
+        if __package__:
+            from . import device_review as screenshot_review
+        else:
+            import device_review as screenshot_review
+        device_review = screenshot_review.validate_export(review, review_path.parent)
+    validate_candidate_review(review, allow_unverified=device_review or bool(review.get("web_review_origin")))
     web_pairs = web_review.validate_export(review, review_path.parent)
     destination = (destination or canonical).resolve()
     if destination.suffix.lower() != ".xlsx":
