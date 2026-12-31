@@ -159,6 +159,6 @@ class DeviceReviewTests(unittest.TestCase):
             self.assertEqual(workbook.sheetnames, ["验收问题"])
             self.assertEqual(workbook.active["C2"].value, "IOS-01 卡片出现多余色块")
             workbook.close()
-        self.assertEqual(list(self.out.glob("*.xlsx")), [report])
+        self.assertEqual([path.resolve() for path in self.out.glob("*.xlsx")], [report.resolve()])
         with self.assertRaisesRegex(ValueError, "登记已存在"):
             ui_review.export_final_report(self.record)
