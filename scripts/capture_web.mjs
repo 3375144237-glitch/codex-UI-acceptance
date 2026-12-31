@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { stdin } from 'node:process';
 import { text } from 'node:stream/consumers';
+import { collectRenderedFonts, textInventory } from './review_fonts.mjs';
 
 function readPage({ selectors, inventory }) {
   const images = [...document.images];
@@ -144,18 +145,24 @@ async function run() {
     if (before.css_size[0] !== config.viewport.width) {
       throw new Error('页面有横向溢出，无法按指定视口宽度归一。请先核对视口，并单独保留溢出证据。');
     }
+    const fontInput = await page.evaluate(textInventory, {
+      component: config.component, deadline: Date.now() + 750,
+    }).catch(() => null);
     await page.screenshot({ path: config.png, fullPage: true, scale: 'device' });
     const after = await read();
     if (JSON.stringify(before) !== JSON.stringify(after) || page.url() !== url) {
       throw new Error('采集前后页面位置、尺寸或所测节点发生变化。请指定能代表页面就绪的 --ready 选择器后重试。');
     }
+    const time = new Date().toISOString();
     const png = await readFile(config.png);
+    const rendered_fonts = await collectRenderedFonts(page, fontInput, config.component, url);
     return {
       ...after,
       screenshot_size: [png.readUInt32BE(16), png.readUInt32BE(20)],
       requested_url: config.url,
       url,
-      time: new Date().toISOString(),
+      time,
+      rendered_fonts,
       browser: `Chrome ${browser.version()} (${config.browser})`,
       user_agent: await page.evaluate(() => navigator.userAgent),
     };

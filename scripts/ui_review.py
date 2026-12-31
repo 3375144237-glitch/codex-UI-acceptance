@@ -29,7 +29,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.worksheet.datavalidation import DataValidation
 
 if __package__:
-    from . import web_design, web_figma, web_measure, web_review
+    from . import review_evidence, web_design, web_figma, web_measure, web_review
     from .asset_review import find_asset_markers, validate_asset_review
     from .review_checks import (
         FINAL_HEADERS, OPEN_STATUSES, REGRESSION_REGION, FIX_CHECK_KEY, Evidence, build_fix_plan, load_fix_baseline,
@@ -37,6 +37,7 @@ if __package__:
         validate_candidate_review, validate_coverage, validate_fix, _linked_issue_ids, _read_original_issues,
     )
 else:
+    import review_evidence
     import web_design
     import web_figma
     import web_measure
@@ -507,6 +508,7 @@ def prepare_web_session(args: argparse.Namespace) -> dict[str, Any]:
         )
         png = temp / "capture.png"
         capture = web_measure.capture_web(args, viewport, specs, png)
+        rendered_fonts = capture.pop("rendered_fonts", None)
         actual = _web_rgb(png)
         factor = web_measure.screenshot_scale(capture, actual.size)
         component = _component_region(capture, args.component_selector, factor, actual.size) if args.component_selector else None
@@ -576,6 +578,7 @@ def prepare_web_session(args: argparse.Namespace) -> dict[str, Any]:
     if asset_scope["source_status"] == "unavailable":
         review["unverified"] = [f"{scope_name}：{asset_scope['reason']}"]
     web_review.initialize(review, session)
+    review_evidence.save(review, session, font_evidence=rendered_fonts)
     (session / "review.json").write_text(json.dumps(review, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return review
 
@@ -1748,6 +1751,10 @@ def main(argv: list[str] | None = None) -> int:
             unpaired = review["pixel_comparison_region"]
             numeric = sum(item["status"] == "待确认" for item in checks)
             print(f"验收记录：{args.out / 'review.json'}")
+            if location := review["review_evidence"].get("path"):
+                print(f"字体取证和独立复核清单：{args.out / location}")
+            else:
+                print(review["review_evidence"]["reason"])
             print(f"待确认像素候选 {len(review['findings']) - numeric} 项，数值候选 {numeric} 项，"
                   f"未测 {sum(item['status'] == '未测' for item in checks)} 项。")
             if unpaired["design_unpaired"] or unpaired["actual_unpaired"]:

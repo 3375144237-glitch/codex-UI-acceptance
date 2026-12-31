@@ -13,11 +13,13 @@ from pathlib import Path
 from PIL import Image
 
 if __package__:
+    from . import review_evidence
     from .asset_review import find_asset_markers, index_canvas
     from .figma_source import node_id
     from .review_checks import _index, _text
     from .web_measure import as_box, scaled_bbox
 else:
+    import review_evidence
     from asset_review import find_asset_markers, index_canvas
     from figma_source import node_id
     from review_checks import _index, _text
@@ -280,6 +282,7 @@ def prepare(args, ui):
               "files": {p: _digest(dest / p) for p in originals}}
     _write(dest / LEDGER, ledger)
     draft["device_review_origin"] = {"manifest": LEDGER, "sha256": _digest(dest / LEDGER)}
+    review_evidence.save(draft, dest, design_box=design_box((0, 0, *design.size)))
     _write(dest / "review.json", draft)
     return draft
 
@@ -354,6 +357,10 @@ def main(argv=None):
     _, _, w, h = review["pixel_comparison_region"]["design_bbox"]
     print(f"扫描重叠区 {w}×{h} px，得到 {len(review['findings'])} 项待核候选。")
     print(f"请复核共同元素、未配对边缘和反向覆盖记录：{args.out / 'review.json'}")
+    if location := review["review_evidence"].get("path"):
+        print(f"字体取证和独立复核清单：{args.out / location}")
+    else:
+        print(review["review_evidence"]["reason"])
     return 0
 
 

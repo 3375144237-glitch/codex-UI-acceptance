@@ -108,7 +108,7 @@ def capture_web(args, viewport, specs, png):
         "url": args.url, "png": str(png.resolve()), "browser": args.browser, "ready": args.ready,
         "viewport": dict(zip(("width", "height"), viewport)), "dpr": args.dpr,
         "inventory": bool(args.figma or args.figma_snapshot or args.design_evidence),
-        "selectors": sorted(selectors),
+        "selectors": sorted(selectors), "component": args.component_selector,
     }
     try:
         proc = subprocess.run(
